@@ -112,6 +112,9 @@ mon() {
     | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -v -E '^\(qemu\)|^QEMU .*monitor' || true
 }
 
+# 가상 머신에 넘긴 토큰이 있는지(device_add 의 id=token)
+vm_has_token() { mon "info usb" | grep -qE 'ID: token$'; }
+
 cmd_check() {
   local d t
   [ -x "$QEMU" ] && echo "qemu: $("$QEMU" --version | head -1)" || echo "qemu: 없음"
@@ -202,6 +205,7 @@ cmd_token() {
   case "${1:-status}" in
     in)
       running || die "가상 머신이 꺼져 있습니다"
+      vm_has_token && die "토큰이 이미 가상 머신에 있습니다. 이 기기로 되돌리려면 ljtf-vm token out"
       t=$(pick_token "${2:-}") || exit 1
       read -r b a p <<<"$t"
       need_rw "$(usb_node "$b" "$a")"
@@ -210,6 +214,7 @@ cmd_token() {
       ;;
     out)
       running || die "가상 머신이 꺼져 있습니다"
+      vm_has_token || die "가상 머신에 넘긴 토큰이 없습니다(ljtf-vm token status 로 확인)"
       mon "device_del token"
       echo "토큰을 이 기기로 되돌렸습니다."
       ;;

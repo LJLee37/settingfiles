@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# ljtf-vm: LJTF 컨트롤 카드(microSD)를 LJGaming 에서 재부팅 없이 QEMU/KVM 가상 머신으로 켭니다(2026-12-14).
+# settingfiles 의 ljgaming/ljtf-vm/ljtf-vm 이고, ljgaming/install.sh 가 ~/.local/bin/ljtf-vm 으로 링크합니다. ljgaming/docs/ljtf-vm.md
+#
+#   ljtf-vm check                  카드, 토큰, 권한, qemu 를 확인만 함
+#   ljtf-vm start [--token]        켜기. --token 이면 토큰을 처음부터 넘김(LUKS 를 토큰으로 열 때)
+#   ljtf-vm token in|out|status    토큰을 가상 머신으로 넘기기, 이 기기로 되돌리기, 지금 상태
+#   ljtf-vm stop                   ACPI 종료 요청(가상 머신 안에서 정상 종료가 돌아감)
+#   ljtf-vm status                 돌고 있는지, 로그 끝부분
+#   LJTF_VM_GPU=plain ljtf-vm start  화면을 GPU 가속(virgl, 기본 gl) 없이. vga 는 표준 VGA, venus 는 Vulkan 이 필요할 때만
+#   ljtf-vm key ctrl-alt-f3        키를 가상 머신에 바로 보냄(텍스트 콘솔 전환 등)
+#
+# - 카드는 이 기기에서 마운트하거나 잠금 해제하지 않고 통째로 가상 머신에 붙입니다. LUKS 는 가상 머신 안에서 열리므로
+#   이 기기의 페이지 캐시에는 암호문만 남습니다.
+# - 네트워크는 QEMU 사용자 모드(NAT)입니다. 가상 머신에서 나가는 연결은 그대로 되고, 들어오는 것은 이 기기의
+#   127.0.0.1:2222 -> 가상 머신 22 하나뿐입니다. 가상 머신에서 이 기기는 10.0.2.2 입니다.
+# - ~/.ssh/config 의 "settingfiles: ljtf-vm" 블록(ljgaming/install.sh 가 둠)이 이 스크립트의 qemu 프로세스 이름(ljtf-qemu)을
+#   보고, 도는 동안 ssh ljtf 를 127.0.0.1:2222 로 돌립니다. herdr 의 ljtf 머신이 그대로 가상 머신에 붙습니다.
+# - 메모리: 이 CPU 는 가상 머신 메모리 암호화(SEV, TDX)를 못 합니다. 대신 qemu 코어 덤프에 손님 메모리를 넣지 않고
+#   (dump-guest-core=off, LimitCORE=0), KSM 병합을 끕니다. 이 기기의 스왑은 zram(메모리)뿐입니다.
+set -euo pipefail
+
+# 카드 크기는 저장소의 hosts/ljtf.env(DISK_BYTES)에서 읽습니다. 링크를 따라가 저장소를 찾습니다.
+REPO=$(dirname "$(dirname "$(dirname "$(readlink -f "$0")")")")
+CARD_BYTES=$(sed -n 's/^DISK_BYTES=\([0-9]*\).*/\1/p' "$REPO/hosts/ljtf.env" 2>/dev/null | head -1)
+MAC=52:54:00:4c:54:46        # LJTF 안의 NetworkManager 연결 "ljgaming-vm" 이 이 MAC 에만 붙음
+SSH_PORT=2222
+MEM=8G
+CPUS=6
+PROC=ljtf-qemu
+UNIT=ljtf-vm
+STATE=${XDG_DATA_HOME:-$HOME/.local/share}/ljtf-vm
+RUN=${XDG_RUNTIME_DIR:?}/ljtf-vm
+MON=$RUN/monitor.sock
+OVMF_CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd
+OVMF_VARS_TEMPLATE=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+QEMU=/usr/bin/qemu-system-x86_64
+
+die() { echo "ljtf-vm: $*" >&2; exit 1; }
+[ -n "$CARD_BYTES" ] || die "$REPO/hosts/ljtf.env 에서 DISK_BYTES 를 읽지 못했습니다"
+
+running() { pgrep -u "$USER" -x "$PROC" >/dev/null; }
+
+# LJTF 카드의 디스크(/dev/sdX). partlabel 세 개가 한 디스크에 있고 크기가 맞아야 합니다.
+card_disk() {
+  local root d l
+  root=$(readlink -f /dev/disk/by-partlabel/ljtf-root 2>/dev/null) && [ -b "$root" ] || return 1
+  d=$(lsblk -no PKNAME "$root" | head -1)
+  [ -n "$d" ] && [ -b "/dev/$d" ] || return 1
+  for l in ljtf-efi ljtf-vault; do
+    [ "$(lsblk -no PKNAME "$(readlink -f "/dev/disk/by-partlabel/$l")" 2>/dev/null | head -1)" = "$d" ] || return 1
+  done
+  [ "$(lsblk -bdno SIZE "/dev/$d")" = "$CARD_BYTES" ] || return 1
+  echo "/dev/$d"
+}
+
+# 이 기기가 카드의 파티션을 마운트했거나 잠금 해제(dm-crypt)했으면 참
+card_busy() {
+  local n=${1#/dev/} h
+  [ -n "$(lsblk -nro MOUNTPOINTS "$1" | tr -d '[:space:]')" ] && return 0
+  for h in /sys/block/"$n"/holders /sys/block/"$n"/"$n"*/holders; do
+    [ -n "$(ls -A "$h" 2>/dev/null)" ] && return 0
+  done
+  return 1
+}
+
+# 이 기기에 꽂힌 FIDO 토큰: 한 줄에 "버스 주소 제품명"
+host_tokens() {
+  local h n info bus dev prod
+  for h in /sys/class/hidraw/hidraw*; do
+    [ -e "$h" ] || continue
+    n=/dev/${h##*/}
+    udevadm info -q property -n "$n" 2>/dev/null | grep -qx 'ID_FIDO_TOKEN=1' || continue
+    info=$(udevadm info -a -n "$n")
+    bus=$(grep -m1 -oP 'ATTRS\{busnum\}=="\K[0-9]+' <<<"$info")
+    dev=$(grep -m1 -oP 'ATTRS\{devnum\}=="\K[0-9]+' <<<"$info")
+    prod=$(grep -m1 -oP 'ATTRS\{product\}=="\K[^"]*' <<<"$info")
+    echo "$bus $dev $prod"
+  done | sort -u
+}
+
+# 넘길 토큰 하나. 둘 이상이면 인자(버스:주소)로 고르게 합니다(같은 모델이라 A, B 를 구별할 수 없음).
+pick_token() {
+  local want=${1:-} list n
+  list=$(host_tokens)
+  [ -n "$list" ] || die "이 기기에 꽂힌 FIDO 토큰이 없습니다"
+  if [ -n "$want" ]; then
+    grep -E "^${want%%:*} ${want##*:} " <<<"$list" || die "버스:주소 $want 인 토큰이 없습니다. 목록:
+$list"
+    return
+  fi
+  n=$(grep -c . <<<"$list")
+  [ "$n" = 1 ] || die "토큰이 ${n}개입니다. 넘길 것을 버스:주소로 주십시오(나중에 꽂은 것이 주소가 큼):
+$list"
+  echo "$list"
+}
+
+usb_node() { printf '/dev/bus/usb/%03d/%03d' "$1" "$2"; }
+
+need_rw() {
+  local f
+  for f in "$@"; do
+    [ -r "$f" ] && [ -w "$f" ] && continue
+    die "$f 에 읽기 쓰기 권한이 없습니다. root 로 한 번(장치를 다시 꽂으면 다시):
+  sudo -A setfacl -m u:$USER:rw $*"
+  done
+}
+
+mon() {
+  [ -S "$MON" ] || die "모니터 소켓이 없습니다(가상 머신이 꺼져 있음)"
+  printf '%s\n' "$*" | socat -t 3 - "UNIX-CONNECT:$MON" | tr -d '\r' \
+    | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -v -E '^\(qemu\)|^QEMU .*monitor' || true
+}
+
+cmd_check() {
+  local d t
+  [ -x "$QEMU" ] && echo "qemu: $("$QEMU" --version | head -1)" || echo "qemu: 없음"
+  [ -c /dev/kvm ] && [ -w /dev/kvm ] && echo "kvm: 됨" || echo "kvm: 안 됨"
+  if d=$(card_disk); then
+    echo "카드: $d ($(lsblk -no MODEL "$d" | head -1 | xargs), $(lsblk -bdno SIZE "$d") 바이트)"
+    card_busy "$d" && echo "  경고: 이 기기가 카드 파티션을 쓰고 있음(마운트나 잠금 해제)"
+    { [ -r "$d" ] && [ -w "$d" ]; } && echo "  권한: 됨" || echo "  권한: 없음(sudo -A setfacl -m u:$USER:rw $d)"
+  else
+    echo "카드: 못 찾음"
+  fi
+  t=$(host_tokens)
+  if [ -n "$t" ]; then
+    while read -r b a p; do
+      n=$(usb_node "$b" "$a")
+      { [ -r "$n" ] && [ -w "$n" ]; } && r="권한 됨" || r="권한 없음(sudo -A setfacl -m u:$USER:rw $n)"
+      echo "토큰(이 기기): $b:$a $p, $r"
+    done <<<"$t"
+  else
+    echo "토큰(이 기기): 없음"
+  fi
+  running && echo "가상 머신: 도는 중" || echo "가상 머신: 꺼짐"
+}
+
+cmd_start() {
+  local d tok="" b a p args
+  if [ "${1:-}" = --token ]; then tok=$(pick_token "${2:-}") || exit 1; fi
+  [ -x "$QEMU" ] || die "qemu 가 없습니다"
+  running && die "이미 돌고 있습니다"
+  d=$(card_disk) || die "LJTF 카드를 찾지 못했습니다(partlabel ljtf-efi, ljtf-vault, ljtf-root, 크기 $CARD_BYTES)"
+  card_busy "$d" && die "이 기기가 카드의 파티션을 쓰고 있습니다(마운트나 잠금 해제). 풀고 다시 하십시오"
+  if [ -n "$tok" ]; then read -r b a p <<<"$tok"; need_rw "$d" "$(usb_node "$b" "$a")"; else need_rw "$d"; fi
+  mkdir -p "$STATE"
+  mkdir -p -m 700 "$RUN"
+  [ -f "$STATE/OVMF_VARS.4m.fd" ] || install -m 600 "$OVMF_VARS_TEMPLATE" "$STATE/OVMF_VARS.4m.fd"
+  args=(
+    -name "LJTF,process=$PROC"
+    # vmport=off: vmmouse 를 붙이지 않음. 손님 커널이 vmmouse 를 켜면 입력이 USB 태블릿에서 그리로 가 마우스가 멈췄음(2026-12-14)
+    -machine q35,accel=kvm,dump-guest-core=off,mem-merge=off,vmport=off
+    -cpu host -smp "$CPUS" -m "$MEM"
+    -rtc base=utc
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+    -drive "if=pflash,format=raw,file=$STATE/OVMF_VARS.4m.fd"
+    # 디스크 입출력은 iothread 와 스레드 풀에서(aio=threads). aio=native 는 USB 리더의 큐(깊이 1)가 차면 메인
+    # 스레드가 막혀 화면과 입력까지 멈췄음(2026-12-14). writeback: 이 기기의 페이지 캐시가 읽기를 받아 줌. 카드는
+    # 가상 머신 안에서 LUKS 로 열리므로 캐시에 있는 것은 암호문이고, 가상 머신의 flush 는 그대로 fdatasync 됨.
+    -object iothread,id=io0
+    -drive "file=$d,format=raw,if=none,id=card,cache=writeback,aio=threads"
+    -device virtio-blk-pci,drive=card,iothread=io0,bootindex=1
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
+    -device "virtio-net-pci,netdev=n0,mac=$MAC"
+    -device qemu-xhci,id=xhci
+    -device usb-tablet,bus=xhci.0
+    -monitor "unix:$MON,server=on,wait=off"
+  )
+  # 화면: LJTF_VM_GPU=gl(기본, virgl 로 GPU 가속), plain(virtio 화면, 가속 없음), vga(표준 VGA 1920x1080).
+  # virtio 는 qemu-hw-display-virtio-gpu(-gl) 가 있어야 함. 없으면 virtio-vga 를 만들다 SEGV(2026-12-14).
+  case "${LJTF_VM_GPU:-gl}" in
+    gl) args+=(-device virtio-vga-gl -display gtk,gl=on) ;;
+    # venus: 손님에 호스트 Vulkan 을 넘김(손님은 vulkan-virtio 가 있어야 함). blob 자원을 손님에 비추려면 손님 메모리가
+    # 공유 memfd 여야 함(QEMU virtio-gpu 문서). 2026-12-14 시험: Vulkan 장치는 RTX 2080 으로 잡히지만 창 화면이 지직거림.
+    # 창이 있는 Vulkan 앱은 손님에서 MESA_VK_WSI_DEBUG=sw 로 띄우면 대체로 정상(잔상, 조금 느림). Zink(GL 4.6)는 DMABUF 를
+    # 못 내보내 지직거려 쓰지 않음. 손님 OpenGL 은 gl 모드와 같이 virgl(+ LJTF portable 프로필의 virgl-gl43.sh 로 4.3).
+    venus) args+=(-object "memory-backend-memfd,id=mem,size=$MEM,share=on" -machine memory-backend=mem
+                  -device virtio-vga-gl,blob=on,venus=on,hostmem=4G -display gtk,gl=on) ;;
+    plain) args+=(-device virtio-vga -display gtk) ;;
+    vga) args+=(-device VGA,edid=on,xres=1920,yres=1080 -display gtk) ;;
+    *) die "LJTF_VM_GPU 는 gl, venus, plain, vga 중 하나" ;;
+  esac
+  # seccomp: venus 는 virglrenderer 가 렌더 서버를 fork 해 setpgid 를 부르는데, elevateprivileges=deny 가 그것을 막아
+  # 렌더 서버가 SIGSYS 로 죽었음(2026-12-14, audit syscall=109). 필터는 자식에도 물려지므로 venus 에서는 QEMU 기본값만 씀.
+  # qemu 는 일반 사용자로 돌아 elevateprivileges 를 풀어도 권한이 오르지 않음.
+  if [ "${LJTF_VM_GPU:-gl}" = venus ]; then
+    args+=(-sandbox on,obsolete=deny)
+  else
+    args+=(-sandbox on,obsolete=deny,elevateprivileges=deny,resourcecontrol=deny)
+  fi
+  [ -n "$tok" ] && args+=(-device "usb-host,bus=xhci.0,hostbus=$b,hostaddr=$a,id=token")
+  systemd-run --user --unit="$UNIT" --collect --quiet -p LimitCORE=0 \
+    --setenv=WAYLAND_DISPLAY --setenv=DISPLAY "$QEMU" "${args[@]}"
+  sleep 2
+  running || { journalctl --user -u "$UNIT" -n 20 --no-pager; die "켜지지 않았습니다"; }
+  echo "켰습니다(카드 $d${tok:+, 토큰 $b:$a}). 창에서 LUKS 비밀번호를 넣으십시오. 로그: journalctl --user -u $UNIT"
+}
+
+cmd_token() {
+  local b a p t
+  case "${1:-status}" in
+    in)
+      running || die "가상 머신이 꺼져 있습니다"
+      t=$(pick_token "${2:-}") || exit 1
+      read -r b a p <<<"$t"
+      need_rw "$(usb_node "$b" "$a")"
+      mon "device_add usb-host,bus=xhci.0,hostbus=$b,hostaddr=$a,id=token"
+      echo "토큰 $b:$a($p)를 가상 머신으로 넘겼습니다. 이 기기의 sudo 와 ssh 에는 다른 토큰이 필요합니다."
+      ;;
+    out)
+      running || die "가상 머신이 꺼져 있습니다"
+      mon "device_del token"
+      echo "토큰을 이 기기로 되돌렸습니다."
+      ;;
+    status)
+      running && { echo "가상 머신의 USB:"; mon "info usb"; }
+      echo "이 기기의 토큰:"; host_tokens | sed 's/^/  /'
+      ;;
+    *) die "token in|out|status" ;;
+  esac
+}
+
+cmd_stop() {
+  running || die "가상 머신이 꺼져 있습니다"
+  mon system_powerdown
+  echo "종료를 요청했습니다. 꺼진 뒤(ljtf-vm status) 카드를 빼십시오."
+}
+
+cmd_status() {
+  running && echo "가상 머신: 도는 중" || echo "가상 머신: 꺼짐"
+  journalctl --user -u "$UNIT" -n 10 --no-pager 2>/dev/null || true
+}
+
+case "${1:-}" in
+  check) cmd_check ;;
+  start) shift; cmd_start "$@" ;;
+  token) shift; cmd_token "$@" ;;
+  stop) cmd_stop ;;
+  key)
+    # 키를 가상 머신에 바로 보냄(이 기기의 KWin 이 가로채지 않음). 예: ljtf-vm key ctrl-alt-f3
+    running || die "가상 머신이 꺼져 있습니다"
+    [[ "${2:-}" =~ ^[a-z0-9_-]+$ ]] || die "키 이름(QEMU sendkey 형식, 예: ctrl-alt-f3)"
+    mon "sendkey $2" ;;
+  status) cmd_status ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

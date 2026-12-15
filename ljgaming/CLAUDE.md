@@ -56,6 +56,9 @@
 - `ljgaming/docs/osk.md`: 화상 키보드(plasma-keyboard, 2026-11-22). KWin 입력기 자리가 하나라 IBus 와 번갈아 쓰고, 작업
   표시줄의 "화상 키보드 켜기/끄기"(`ljgaming/osk/osk-toggle` 링크)로 바꿉니다. Ghostty(GTK 의 ibus 입력 모듈), 터미널의
   한글 조합, XWayland 앱(Steam, X11 로 뜨는 게임)에서는 안 됩니다.
+- `ljgaming/docs/ljtf-vm.md`: LJTF 카드를 재부팅 없이 QEMU/KVM 가상 머신으로 켜서 컨트롤 노드로 씁니다(`ljtf-vm`, 2026-12-14).
+  토큰 하나를 `ljtf-vm token in|out` 으로 옮겨 쓰고, 가상 머신에 넘긴 동안은 이 기기의 sudo 와 서명이 그 토큰으로 안 됩니다.
+  가상 머신이 도는 동안 카드를 이 기기에서 마운트하거나 잠금 해제하지 않고, 완전히 꺼진 뒤 뺍니다.
 - `docs/pam-u2f.md`: sudo 와 polkit 의 토큰 터치(아래 "root 권한"). 토큰을 바꾸거나 되돌리는 법도 있습니다.
 
 이 기기의 `~/docs` 에 있는 것:

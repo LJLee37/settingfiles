@@ -5,6 +5,7 @@
 #   - Claude Code mod(usage-meter, session-board)는 claude-mods/(server-automation 원본의 사본)를 로컬 폴더
 #     마켓플레이스로 등록해 user scope 로 깝니다. 폴더에서 바로 읽으므로 git pull 하면 새 세션부터 새 판입니다.
 #   - 이 clone 의 git pull 이 커밋 서명(토큰 A, B)을 확인하게 합니다(2026-11-19).
+#   - LJTF 카드를 가상 머신으로 켜는 ljtf-vm 을 링크하고 ~/.ssh/config 에 그 블록을 둡니다(2026-12-14).
 #
 #   ljgaming/install.sh          설치와 갱신(이미 된 것은 건너뜀)
 #   ljgaming/install.sh --check  아무것도 바꾸지 않고 상태만 봄
@@ -17,7 +18,7 @@ CHECK=0
 case "${1:-}" in
   --check) CHECK=1 ;;
   "") ;;
-  *) sed -n 2,12p "$0"; exit 64 ;;
+  *) sed -n 2,13p "$0"; exit 64 ;;
 esac
 [ "$(id -u)" -ne 0 ] || { echo "root 가 아니라 평소 사용자로 돌리세요" >&2; exit 1; }
 
@@ -110,4 +111,60 @@ if [ -f "$signers" ]; then
     G\ *) ok "지금 커밋 ${sig#G } 의 서명 확인됨" ;;
     *) todo "지금 커밋의 서명이 확인되지 않음(${sig:-알 수 없음})" ;;
   esac
+fi
+
+# --- 4. LJTF 가상 머신(ljtf-vm) ------------------------------------------------------
+# LJTF 카드를 재부팅 없이 QEMU/KVM 가상 머신으로 켜는 ljtf-vm 을 ~/.local/bin 에 링크하고, 도는 동안 ssh ljtf 를 가상 머신으로
+# 돌리는 블록을 ~/.ssh/config 에 둡니다(2026-12-14, ljgaming/docs/ljtf-vm.md). 패키지는 root 가 필요해 알리기만 합니다.
+step "LJTF 가상 머신(ljtf-vm)"
+vm_src="$HERE/ljgaming/ljtf-vm/ljtf-vm"
+vm_bin="$HOME/.local/bin/ljtf-vm"
+if [ -L "$vm_bin" ] && [ "$(readlink -f "$vm_bin")" = "$vm_src" ]; then
+  ok "$vm_bin -> 저장소"
+elif [ -e "$vm_bin" ] && [ ! -L "$vm_bin" ] && ! cmp -s "$vm_src" "$vm_bin"; then
+  todo "$vm_bin 이 저장소 판과 다른 파일이라 두지 않음(합친 뒤 지우고 다시 돌리세요)"
+elif doing; then
+  mkdir -p "$(dirname "$vm_bin")"
+  ln -sfn "$vm_src" "$vm_bin"
+  did "$vm_bin -> 저장소"
+else
+  todo "$vm_bin 링크 없음"
+fi
+# 화면 모듈(virtio-gpu 를 빼면 virtio-vga 가 SEGV), USB 넘기기, OVMF, 모니터에 붙는 socat.
+vm_pkgs=(qemu-system-x86 qemu-ui-gtk qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-gl qemu-hw-display-virtio-vga
+  qemu-hw-display-virtio-vga-gl qemu-hw-usb-host edk2-ovmf socat)
+vm_missing=$(pacman -T "${vm_pkgs[@]}" | tr '\n' ' ' || true)
+if [ -z "${vm_missing// }" ]; then ok "qemu 패키지 ${#vm_pkgs[@]}개"; else todo "패키지 없음(root): sudo pacman -S --needed $vm_missing"; fi
+# ssh 는 키워드마다 처음 본 값을 쓰므로 이 블록은 "Host ljtf" 블록보다 위에 있어야 합니다. 없으면 파일 맨 앞에 넣고, 있으면
+# 그 자리에서 바꿉니다. 키와 사용자는 기기마다 둔 "Host ljtf" 블록이 정합니다.
+ssh_conf="$HOME/.ssh/config"
+vm_begin="# >>> settingfiles: ljtf-vm >>>"
+vm_end="# <<< settingfiles: ljtf-vm <<<"
+vm_block="$vm_begin
+# ljtf-vm 이 LJTF 카드를 가상 머신으로 켜 둔 동안(ljtf-qemu 프로세스가 있을 때) ssh ljtf 를 가상 머신으로 돌립니다
+# (settingfiles ljgaming/docs/ljtf-vm.md). 카드가 여기 있으니 진짜 LJTF 가 LAN 에 함께 있을 수 없습니다. HostKeyAlias 로
+# known_hosts 의 LJTF 호스트 키를 그대로 씁니다. \"Host ljtf\" 블록보다 위에 있어야 합니다.
+Match originalhost ljtf,ljtf.local exec \"pgrep -u %u -x ljtf-qemu >/dev/null\"
+    HostName 127.0.0.1
+    Port 2222
+    HostKeyAlias ljtf.local
+$vm_end"
+vm_have=$(awk -v b="$vm_begin" -v e="$vm_end" '$0 == b { f = 1 } f { print } $0 == e { f = 0 }' "$ssh_conf" 2>/dev/null || true)
+if [ "$vm_have" = "$vm_block" ]; then
+  ok "~/.ssh/config 의 ljtf-vm 블록"
+elif doing; then
+  mkdir -p -m 700 "$HOME/.ssh"
+  vm_tmp=$(mktemp "$ssh_conf.XXXXXX")
+  if [ -n "$vm_have" ]; then
+    awk -v b="$vm_begin" -v e="$vm_end" -v blk="$vm_block" '$0 == b { f = 1; print blk; next } f && $0 == e { f = 0; next } !f' \
+      "$ssh_conf" >"$vm_tmp"
+  else
+    { printf '%s\n\n' "$vm_block"; cat "$ssh_conf" 2>/dev/null || true; } >"$vm_tmp"
+  fi
+  [ -f "$ssh_conf" ] && cp -p "$ssh_conf" "$ssh_conf.bak-ljtf-vm-$(date +%Y%m%d%H%M%S)"
+  chmod 600 "$vm_tmp"
+  mv "$vm_tmp" "$ssh_conf"
+  did "~/.ssh/config 의 ljtf-vm 블록(백업 $ssh_conf.bak-ljtf-vm-*)"
+else
+  todo "~/.ssh/config 에 ljtf-vm 블록이 없거나 다름"
 fi

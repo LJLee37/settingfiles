@@ -7,7 +7,8 @@
 #   다른 기기에서 가상 머신으로 켬). virtio-gpu 의 virgl 은 OpenGL 4.3 의 확장을 모두 갖췄는데 GLSL 을 420 으로 내보여 4.2 로
 #   보이고(NVIDIA 호스트에서 확인), 4.3 을 요구하는 Ghostty 1.4 가 "failed to create EGL context err=error.BadMatch" 로 뜨지
 #   않습니다. 그래서 GL 드라이버가 virgl 이고 4.3 보다 낮게 보이며 4.3 의 확장이 모두 있을 때만 MESA_GL_VERSION_OVERRIDE=4.3,
-#   MESA_GLSL_VERSION_OVERRIDE=430 을 줍니다(조건은 스크립트 머리말, 판단에 mesa-utils 의 eglinfo 를 씀). 실제 기기, 4.3 이상을
+#   MESA_GLSL_VERSION_OVERRIDE=430 을 줍니다(조건은 스크립트 머리말). 판단에 쓰는 eglinfo(mesa-utils)는 plasma 프로필의
+#   plasma-disks -> kinfocenter 의 의존성으로 들어옵니다. 없으면 스크립트는 아무것도 하지 않습니다. 실제 기기, 4.3 이상을
 #   주는 호스트, native context(iris, radeonsi), 3D 없는 virtio-gpu(llvmpipe)에서는 아무것도 하지 않습니다.
 #   venus 와 Zink(GL 4.6)로도 Ghostty 는 뜨지만 NVIDIA 호스트에서는 화면이 지직거려 쓰지 않습니다(Zink 가 DMABUF 를 내보내지
 #   못해 CPU 읽기로 감).

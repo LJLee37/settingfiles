@@ -94,6 +94,9 @@
   보냅니다. 그 자리에서는 모니터의 `mouse_set <태블릿 번호>`(`info mice`)로 풀고, ljtf-vm 은 `vmport=off` 로 켭니다.
 - **venus 의 Vulkan 이 안 됨:** 위의 seccomp. 확인은 `journalctl -k | grep type=1326` 의 syscall 번호(109 는 setpgid)와
   `pgrep -a virgl_render` 입니다.
+- **켤 때마다 DrKonqi 가 bwrap 충돌(SIGSYS)을 알림:** 무해합니다. GTK 화면이 그림을 읽을 때 glycin(2.2.6)이 로더를 bwrap 으로
+  가두려 하는데, bwrap 이 QEMU 의 seccomp 를 물려받아 mount(syscall 165)가 막혀 죽습니다. glycin 은 bwrap 없이 읽고 가상 머신은
+  그대로 돕니다. 알림을 없애려고 `-sandbox` 를 빼지 않습니다.
 - **Zink 의 Ghostty 화면이 지직거림:** Zink 는 DMABUF 내보내기가 성공을 돌려주는데 fd 가 -1 이라 Ghostty 가 CPU 읽기로 갑니다.
   llvmpipe 에서 `/dev/udmabuf` 를 가려 같은 CPU 경로로 떨어뜨리면 지직거리지 않아, Ghostty 가 아니라 Zink(venus)에서 읽는
   쪽의 문제로 봤습니다.

@@ -1,0 +1,4 @@
+# settingfiles gpu-nvidia.sh: Turing 보다 오래된 NVIDIA GPU(PCI 장치 번호 0x1e00 미만: Volta, Pascal, Maxwell 과 그 전)는
+# nvidia-open 이 지원하지 않으므로(GSP 없음) nouveau 를 씁니다. nvidia-utils 의 "blacklist nouveau" 는 별칭으로 자동으로
+# 부르는 것만 막고, 이름으로 부르는 것(kmod load nouveau)은 막지 않습니다. Turing 이후 GPU 에서는 이 규칙이 맞지 않아 그대로 nvidia 를 씁니다.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", ATTR{device}=="0x0[0-9a-f][0-9a-f][0-9a-f]|0x1[0-9a-d][0-9a-f][0-9a-f]", RUN{builtin}+="kmod load nouveau"

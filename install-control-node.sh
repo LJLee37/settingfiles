@@ -148,7 +148,7 @@ else
 fi
 
 # --- 4. 커밋 서명 --------------------------------------------------------------
-# server-automation 은 서명 필수(pre-push 가 막음). 서명은 FIDO2 키로 하고, git 은 아래 래퍼로 ssh-keygen 을 부릅니다.
+# server-automation 은 서명 필수(pre-push 가 막음), settingfiles 도 서명합니다. 서명은 FIDO2 키로 하고, git 은 아래 래퍼로 ssh-keygen 을 부릅니다.
 # GNOME 의 gcr-ssh-agent 를 쓰던 때는 래퍼가 에이전트를 끊었지만, 2026-11-19 부터는 desktop 프로필이 gcr 를 막고 OpenSSH
 # 에이전트를 쓰므로 그대로 넘깁니다(LJTF 에서 에이전트로 서명되는 것을 시험함).
 step "커밋 서명"
@@ -227,8 +227,13 @@ repo_config server-automation gpg.format ssh
 repo_config server-automation user.signingkey "$HOME/.ssh/$FIDO_KEY"
 repo_config server-automation gpg.ssh.allowedSignersFile "$signers"
 repo_config server-automation gpg.ssh.program "$sign_wrapper"
-# settingfiles 도 같은 목록으로 서명을 확인합니다(git log %G?). LJGaming 은 ljgaming/install.sh 가 git-allowed-signers 로 합니다.
+# settingfiles 도 같은 키로 서명하고 같은 목록으로 확인합니다(git log %G?). LJGaming 은 ljgaming/install.sh 가 git-allowed-signers 로 합니다.
+# 2026-12-22 까지는 확인 목록만 두어, 이 기기에서 그냥 git commit 하면 서명 없는 커밋이 생겼습니다(사용자 결정으로 서명도 둠).
+repo_config settingfiles commit.gpgsign true
+repo_config settingfiles gpg.format ssh
+repo_config settingfiles user.signingkey "$HOME/.ssh/$FIDO_KEY"
 repo_config settingfiles gpg.ssh.allowedSignersFile "$signers"
+repo_config settingfiles gpg.ssh.program "$sign_wrapper"
 repo_config worklog core.hooksPath githooks
 # llm-wiki 는 서명하지 않습니다(main-server 의 clone 과 헤르메스의 커밋도 서명하지 않음).
 repo_config llm-wiki commit.gpgsign false

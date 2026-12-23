@@ -127,6 +127,12 @@ export GPG_TTY=`tty`
 #export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock
 
 export EDITOR=nvim
+# nvm 은 기기마다 자리가 다릅니다: Arch 의 nvm 패키지(노드)는 /usr/share/nvm, set.sh 로 깐 기기는 ~/.nvm.
+# 패키지의 init-nvm.sh 는 ~/.nvm 이 없으면 만들고 링크를 둔 뒤 nvm 과 completion 을 읽습니다.
 export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
+if [ -s /usr/share/nvm/init-nvm.sh ]; then
+  \. /usr/share/nvm/init-nvm.sh
+elif [ -s "$NVM_DIR/nvm.sh" ]; then
+  \. "$NVM_DIR/nvm.sh"
+  [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+fi

@@ -124,9 +124,15 @@ alias vim='nvim'
 # ~/.local/bin: uv tool / pip --user / hermes 등. 여기 명시해 두면 Nous Hermes
 # install.sh 의 setup_path 가 PATH 줄을 .zshrc 에 append 하지 않는다(grep guard).
 export PATH="$HOME/.local/bin:$HOME/.local/share/pnpm/bin:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$PATH"
+# nvm 은 기기마다 자리가 다릅니다: Arch 의 nvm 패키지(노드)는 /usr/share/nvm, set.sh 로 깐 기기는 ~/.nvm.
+# 패키지의 init-nvm.sh 는 ~/.nvm 이 없으면 만들고 링크를 둔 뒤 nvm 과 completion 을 읽습니다.
 export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+if [ -s /usr/share/nvm/init-nvm.sh ]; then
+  \. /usr/share/nvm/init-nvm.sh
+elif [ -s "$NVM_DIR/nvm.sh" ]; then
+  \. "$NVM_DIR/nvm.sh"
+  [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+fi
 # rustup: installed with --no-modify-path, so source the env here instead of
 # letting the installer append its own line. Adds ~/.cargo/bin to PATH.
 [ -s "$HOME/.cargo/env" ] && \. "$HOME/.cargo/env"

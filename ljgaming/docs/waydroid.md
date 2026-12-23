@@ -86,3 +86,12 @@ PKGBUILD 를 사용자에게 보여 승인받습니다. 2026-11-18 의 스크립
   `rm -rf /var/lib/waydroid/overlay*`, `waydroid init -f -s GAPPS`, `waydroid-nvidia-setup --mode venus`. 앱과 로그인이 모두 사라집니다.
 - cfg 백업: `/var/lib/waydroid/waydroid.cfg.bak-20261118-pre-houdini`, `waydroid.cfg.bak-20261118-pre-gapps`. 방화벽 백업: `/etc/nftables.conf.bak-20261118-pre-waydroid`.
 - 패키지는 snapper 로도 되돌릴 수 있습니다(2026-11-18: 43, 44 의존성, 45, 46 waydroid-nvidia-bin, 51~54 libhoudini 도구).
+
+## 요점과 남은 확인
+
+CLAUDE.md 에서 옮긴 내용입니다(2026-12-23).
+
+WayDroid(원스토어용). waydroid-nvidia-bin 0.2.0 `--mode venus`, GAPPS(LineageOS 20,
+Android 13), libhoudini, 창 1280x720 고정이고 Plasma 에서만 씁니다(GNOME 에서는 hwcomposer 가 죽음, #21). 소리는
+안드로이드 미디어 음량을 끝까지 올려 두고 Plasma 에서 맞춥니다(기본값 5/15 면 거의 안 들림, 2026-11-23). 재부팅 뒤
+컨테이너는 저절로 뜨고, binder 는 세션을 시작할 때 생깁니다(2026-11-19 확인).

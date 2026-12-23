@@ -78,3 +78,13 @@ shairport-sync 가 AirPlay 2 소켓을 임의 포트에 열기 때문에 마지�
 ## 되돌리기
 
 - `systemctl --user disable --now shairport-sync`, 방화벽의 AirPlay 줄 지우기. 패키지는 snapper 로 되돌리거나 `pacman -R shairport-sync nqptp`.
+
+## 요점과 남은 확인
+
+CLAUDE.md 에서 옮긴 내용입니다(2026-12-23).
+
+AirPlay 2 수신기 "LJGaming" 하나(직접 빌드한 shairport-sync 5.6.3 과 nqptp 1.2.9, 보안
+갱신은 직접 챙김). 1시간 시험 통과(2026-11-18). 남은 확인은 로그아웃 뒤 다시 로그인했을 때 저절로 돌아오는지, 절전
+복귀 뒤 D802C 잡음이 없어지는지입니다. AirPlay 2 에서도 수신기가 원격 제어(다음 곡 등)를 보냅니다(shairport-sync
+5.6.3 의 MPRIS `Next` 등. 설명서 D-Bus.md 의 "Classic AirPlay 에서만" 은 옛 문장, 2026-11-20 정정). 곡이 저절로
+넘어가면 보내는 기기와 함께 이 PC 에서 MPRIS 호출(Plasma 미디어 위젯, 미디어 키, 다른 앱)이 있었는지 봅니다.

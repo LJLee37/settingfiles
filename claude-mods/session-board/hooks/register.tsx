@@ -1,84 +1,39 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ToolSpec } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { Board, BoardView, PaneMode } from '../types'
+import type { PaneMode, View } from '../types'
 import {
-  EMPTY_BOARD,
   EMPTY_VIEW,
-  apply_update,
+  board_rows,
   format_band,
   format_text,
-  is_empty,
-  pane_rows,
-  parse_board,
-  type BoardUpdate,
+  is_task_write,
+  parse_leftover,
+  parse_reading,
+  reinjection,
+  stale_reminder,
 } from './board'
 
 const PANE = 'session-board'
 const PANE_TITLE = '세션 보드'
 // What the dock is asked for: room for a line of Korean without crowding the chat.
 const PANE_COLUMNS = 42
-const TOOL = 'mcp__session-board__update'
 // Redraws "n분 전".
 const TICK_MS = 60_000
+// How often the wiki's remote is read; this session's own writes show at once.
+const FETCH_MS = 5 * 60_000
+// Under the home folder. The first one that is there is the board's source.
+const WIKI = 'gitRepos/llm-wiki'
+const LOCAL_WIKI = '.claude/local-wiki'
+// The system Python: a session's PATH may put another one first.
+const PYTHON = '/usr/bin/python3'
 // Tools that change something. A read-only Bash call does not count.
 const WORK_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Agent', 'Workflow'])
-// Working turns without a write before Claude is reminded: an empty board is
-// worth filling at once, a filled one may simply have nothing to change.
-const REMIND_EMPTY_AFTER = 1
-const REMIND_AFTER = 2
-
-const USAGE = '사용법: /board | /board show | /board goal <내용> | /board add <내용> | /board done <번호>'
-
-const TOOL_SPEC: ToolSpec = {
-  name: 'update',
-  isDeferred: false,
-  description: [
-    "Updates this session's board, the status the user keeps on screen beside the conversation:",
-    'the goal, what is being done, what waits on someone, what remains, and what is done.',
-    'Call it when non-trivial work starts (goal and doneWhen), when a plan is approved (one item per',
-    'step), when an item changes state, and when the goal changes (startNewGoal). Skip it for a',
-    'question answered in one turn. Fields left out stay as they are; an item with an id is merged',
-    'into that item, an item without one is added. Write short text in the language the user works',
-    'in. A waiting item needs waitingOn, a done item needs evidence (a commit hash, a test result, a',
-    'path, or an approval). Call it with no fields to confirm that nothing changed.',
-  ].join(' '),
-  inputSchema: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      goal: { type: 'string', description: 'The current goal in one line.' },
-      doneWhen: { type: 'string', description: 'What makes the goal finished, in one line.' },
-      startNewGoal: {
-        type: 'boolean',
-        description:
-          'Moves the current goal and its done items to past goals before setting goal. Leave it out to reword the goal.',
-      },
-      items: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            id: { type: 'integer', description: 'The item to change; leave it out to add one.' },
-            text: { type: 'string' },
-            state: { type: 'string', enum: ['doing', 'waiting', 'todo', 'done'] },
-            waitingOn: { type: 'string', description: 'Who it waits on, such as 사용자 or 컨트롤 노드.' },
-            evidence: { type: 'string', description: 'What shows it is finished.' },
-          },
-        },
-      },
-      removeIds: {
-        type: 'array',
-        items: { type: 'integer' },
-        description: 'Items that no longer apply. Finished work is marked done instead.',
-      },
-    },
-  },
-}
+const USAGE =
+  '사용법: /board | /board show\n보드는 작업 파일(work/)을 비춥니다. 고치는 것은 scripts/work.py 로 하니 Claude 에게 말씀하세요.'
 
 const viewAtom = atom({ plugin: 'session-board', key: 'view' } as const, EMPTY_VIEW, {
-  shape: 'view-1',
+  shape: 'view-2',
 })
 const tickAtom = atom({ plugin: 'session-board', key: 'tickedAt' } as const, 0)
 const modeAtom = atom({ plugin: 'session-board', key: 'paneMode' } as const, 'auto' as PaneMode)
@@ -89,27 +44,21 @@ const modeAtom = atom({ plugin: 'session-board', key: 'paneMode' } as const, 'au
 // Module state; a reload starts it over, which only delays one reminder.
 let isLive = false
 let didWork = false
-let didUpdate = false
+let didWrite = false
 let needsReinject = false
 let isOpening = false
-// Where the session started, saved into its board so that `session-boards` can
-// name the folder to resume it in.
-let startCwd: string | undefined
-// Board files already made private by this process.
-const privatePaths = new Set<string>()
+let fetchedAt = 0
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    // Headless runs (the SDK, `claude -p`) get no tool, no command and no nudges.
+    // Headless runs (the SDK, `claude -p`) get no command and no nudges.
     if (e.isInteractive) {
       isLive = true
-      startCwd = e.cwd
       await $.command.register({
         name: 'board',
-        description: "Open or edit this session's board",
-        argumentHint: '[show | goal <text> | add <text> | done <id>]',
+        description: "Show this session's tasks",
+        argumentHint: '[show]',
       })
-      await $.tool.register(TOOL_SPEC)
       await tick($)
       $.clock.every(TICK_MS, () => void tick($))
     }
@@ -117,16 +66,21 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Counts work and hands the board back after a compaction or a resume, in the
-  // middle of a turn too. The board's own tool is answered by the hook below.
+  // Counts work, reads the tasks again after a write, and hands them back after
+  // a compaction or a resume, in the middle of a turn too.
   on('tool.call', async ($, e, next) => {
-    if (!isLive || e.agentId !== undefined || e.tool === TOOL) {
+    if (!isLive || e.agentId !== undefined) {
       return next(e)
     }
 
     const ran = await next(e)
 
-    if (WORK_TOOLS.has(e.tool) || (e.tool === 'Bash' && ran.isReadOnly !== true)) {
+    if (e.tool === 'Bash' && is_task_write((e as { command?: unknown }).command)) {
+      didWrite = true
+      await sync_session($)
+      await read_tasks($, false)
+      await update($, viewAtom, view => ({ ...view, staleTurns: 0 }))
+    } else if (WORK_TOOLS.has(e.tool) || (e.tool === 'Bash' && ran.isReadOnly !== true)) {
       didWork = true
     }
 
@@ -141,35 +95,14 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
-  on('tool.call', { tool: TOOL }, async ($, e) => {
-    if (e.agentId !== undefined) {
-      return { deny: 'Only the main session writes the board; report to it instead.' }
-    }
-
-    const board = await sync_session($)
-    const now = await $.clock.now()
-    const applied = apply_update(board, e as unknown as BoardUpdate, now)
-
-    if ('error' in applied) {
-      return { deny: applied.error }
-    }
-
-    didUpdate = true
-    needsReinject = false
-    await save_board($, applied.board)
-
-    return { result: format_text(applied.board, now) }
-  })
-
   on('turn.complete', async ($, e, next) => {
     if (isLive && e.agentId === undefined) {
-      const isStale = didWork && !didUpdate
+      const isStale = didWork && !didWrite
       didWork = false
-      didUpdate = false
+      didWrite = false
 
       if (isStale) {
-        const board = await sync_session($)
-        await save_board($, { ...board, staleTurns: board.staleTurns + 1 })
+        await update($, viewAtom, view => ({ ...view, staleTurns: view.staleTurns + 1 }))
       }
     }
 
@@ -181,8 +114,8 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const board = await sync_session($)
-    const reminder = (await take_reinjection($)) ?? stale_reminder(board)
+    const view = await sync_session($)
+    const reminder = (await take_reinjection($)) ?? stale_reminder(view)
 
     return reminder === undefined
       ? next(e)
@@ -200,11 +133,11 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   // A /clear or an in-process resume goes on under another session id with no
-  // session.start, so the board is dropped here and loaded again by id.
+  // session.start, so the view is dropped here and read again by id.
   on('session.end', async ($, e, next) => {
     if (isLive && (e.reason === 'clear' || e.reason === 'resume')) {
       didWork = false
-      didUpdate = false
+      didWrite = false
       needsReinject = false
       await update($, viewAtom, () => EMPTY_VIEW)
       await update($, modeAtom, () => 'auto' as PaneMode)
@@ -214,43 +147,17 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'board' }, async ($, e) => {
-    const [verb = '', ...rest] = e.args.trim().split(/\s+/)
-    const text = rest.join(' ')
+    const verb = e.args.trim()
 
     if (verb === '') {
       await update($, modeAtom, () => 'asked' as PaneMode)
       const opened = await $.ui.open({ id: PANE, title: PANE_TITLE, columns: PANE_COLUMNS })
       $.ui.invalidate('ui.render')
 
-      return opened.isPlaced
-        ? { text: '세션 보드를 열었습니다.' }
-        : { text: format_text(await sync_session($), await $.clock.now()) }
+      return { text: opened.isPlaced ? '세션 보드를 열었습니다.' : await whole_text($) }
     }
 
-    if (verb === 'show') {
-      return { text: format_text(await sync_session($), await $.clock.now()) }
-    }
-
-    const change = person_change(verb, text)
-
-    if (change === undefined) {
-      return { text: USAGE }
-    }
-
-    const board = await sync_session($)
-    const now = await $.clock.now()
-    const applied = apply_update(board, change, now)
-
-    if ('error' in applied) {
-      return { text: applied.error }
-    }
-
-    // A person's edit says nothing about whether Claude kept the board current.
-    await save_board($, { ...applied.board, staleTurns: board.staleTurns })
-
-    const shown = format_text(applied.board, now)
-
-    return { text: shown, context: [`사용자가 /board 로 세션 보드를 고쳤습니다.\n${shown}`] }
+    return { text: verb === 'show' ? await whole_text($) : USAGE }
   })
 
   on('ui.close', { id: PANE }, async ($, e, next) => {
@@ -284,16 +191,11 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const { board } = await read($, viewAtom)
-
-    if (is_empty(board) && board.staleTurns === 0) {
-      return next(e)
-    }
-
+    const view = await read($, viewAtom)
     const { Text } = $.ui.resolve(e)
-    const now = Math.max(await read($, tickAtom), board.updatedAt)
+    const now = Math.max(await read($, tickAtom), view.readAt)
 
-    return <Text wrap="truncate-end">{format_band(board, now)}</Text>
+    return <Text wrap="truncate-end">{format_band(view, now)}</Text>
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -303,13 +205,13 @@ export const register: Register = on => {
       void $.ui.close({ id: PANE })
     }
 
-    const { board } = await read($, viewAtom)
-    const now = Math.max(await read($, tickAtom), board.updatedAt)
+    const view = await read($, viewAtom)
+    const now = Math.max(await read($, tickAtom), view.readAt)
     const { Box, Text } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="column">
-        {pane_rows(board, now).map(row => (
+        {board_rows(view, now).map(row => (
           <Text
             bold={row.tone === 'head'}
             dimColor={row.tone === 'dim'}
@@ -323,46 +225,18 @@ export const register: Register = on => {
   })
 }
 
-function person_change(verb: string, text: string): BoardUpdate | undefined {
-  if (text === '') {
-    return undefined
-  }
-
-  if (verb === 'goal') {
-    return { goal: text }
-  }
-
-  if (verb === 'add') {
-    return { items: [{ text }] }
-  }
-
-  const id = Number(text)
-
-  return verb === 'done' && Number.isInteger(id)
-    ? { items: [{ id, state: 'done', evidence: '사용자가 완료로 표시' }] }
-    : undefined
-}
-
-function stale_reminder(board: Board): string | undefined {
-  const limit = is_empty(board) ? REMIND_EMPTY_AFTER : REMIND_AFTER
-
-  return board.staleTurns < limit
-    ? undefined
-    : `세션 보드가 ${board.staleTurns}턴째 갱신되지 않았습니다. 진행 상태가 바뀌었으면 ${TOOL} 로 갱신하고, 바뀐 것이 없으면 인자 없이 호출해 확인하세요. 한 턴에 끝나는 질문이면 무시해도 됩니다.`
-}
-
-// The board as Claude last knew it, once, after a compaction or a resume.
 async function take_reinjection($: EngineInterface): Promise<string | undefined> {
   if (!needsReinject) {
     return undefined
   }
 
   needsReinject = false
-  const board = await sync_session($)
 
-  return is_empty(board)
-    ? undefined
-    : `세션 보드의 현재 상태입니다(대화가 요약되거나 재개되어 다시 알립니다).\n${format_text(board, await $.clock.now())}`
+  return reinjection(await sync_session($), await $.clock.now())
+}
+
+async function whole_text($: EngineInterface): Promise<string> {
+  return format_text(await sync_session($), await $.clock.now())
 }
 
 async function open_unasked($: EngineInterface) {
@@ -381,79 +255,90 @@ async function open_unasked($: EngineInterface) {
 }
 
 async function tick($: EngineInterface) {
+  const before = fetchedAt
   await sync_session($)
   const now = await $.clock.now()
+
+  if (fetchedAt === before && now - fetchedAt >= FETCH_MS) {
+    await read_tasks($, true)
+  }
+
   await update($, tickAtom, () => now)
 }
 
 // Brings the view to the current session: a new process, a /clear or a resume.
-async function sync_session($: EngineInterface): Promise<Board> {
+async function sync_session($: EngineInterface): Promise<View> {
   const sessionId = await $.session.id()
-  const view: BoardView = await read($, viewAtom)
+  const view: View = await read($, viewAtom)
 
   if (view.sessionId === sessionId) {
-    return view.board
+    return view
   }
 
-  const board = await load_board($, sessionId)
-  await update($, viewAtom, () => ({ sessionId, board }))
-  needsReinject = !is_empty(board)
+  const source = await find_source($)
+  const leftover = await read_leftover($, sessionId)
+  await update($, viewAtom, () => ({ ...EMPTY_VIEW, ...source, sessionId, leftover }))
+  await read_tasks($, true)
+  needsReinject = true
 
-  return board
+  return read($, viewAtom)
 }
 
-async function save_board($: EngineInterface, board: Board) {
-  const sessionId = await $.session.id()
-  // The first folder stays: a resume has to start from it anyway.
-  const saved = board.cwd === undefined && startCwd !== undefined ? { ...board, cwd: startCwd } : board
-  await update($, viewAtom, () => ({ sessionId, board: saved }))
-  const path = await board_path($, sessionId)
+async function find_source($: EngineInterface): Promise<Pick<View, 'root' | 'isWiki'>> {
+  const home = await $.env.get('HOME')
 
-  if (path !== undefined) {
-    await $.fs.write(path, `${JSON.stringify(saved, null, 2)}\n`)
-    await make_private($, path)
+  for (const folder of home === undefined ? [] : [WIKI, LOCAL_WIKI]) {
+    const root = `${home}/${folder}`
+
+    if (await $.fs.exists(`${root}/scripts/work.py`)) {
+      return { root, isWiki: folder === WIKI }
+    }
   }
+
+  return { root: '', isWiki: false }
 }
 
-// `$.fs.write` takes no mode and a new file comes out 644, while a rewrite keeps
-// the mode it finds. So once per path and process: that also tightens a board
-// and folder an older version left readable. A failure costs no save.
-async function make_private($: EngineInterface, path: string) {
-  if (privatePaths.has(path)) {
+// Reads the tasks through the folder's own script. For the wiki that is the
+// fetched remote, so the working tree other sessions share is left alone. A
+// failure keeps the last reading and says so.
+async function read_tasks($: EngineInterface, isFetching: boolean) {
+  const { root, sessionId } = await read($, viewAtom)
+
+  if (root === '') {
     return
   }
 
-  privatePaths.add(path)
+  const now = await $.clock.now()
+
+  if (isFetching) {
+    fetchedAt = now
+  }
+
+  const argv = [PYTHON, `${root}/scripts/work.py`, 'board', '--session', sessionId, ...(isFetching ? ['--fetch'] : [])]
 
   try {
-    const ran = await $.process.run(['chmod', 'go-rwx', path.slice(0, path.lastIndexOf('/')), path])
+    const ran = await $.process.run(argv)
+    const reading = ran.exitCode === 0 ? parse_reading(ran.stdout) : null
 
-    if (ran.exitCode !== 0) {
-      $.ui.log(`session-board: chmod ${path} exited ${ran.exitCode}: ${ran.stderr.trim()}`, { to: 'debug' })
+    if (reading === null) {
+      throw new Error(`exit ${ran.exitCode}: ${ran.stderr.trim()}`)
     }
+
+    await update($, viewAtom, view => ({
+      ...view,
+      tasks: reading.tasks,
+      isFetched: isFetching ? reading.isFetched : view.isFetched,
+      readAt: reading.isFetched || view.readAt === 0 ? now : view.readAt,
+      leftover: reading.tasks.some(task => task.sessions.includes(sessionId)) ? [] : view.leftover,
+    }))
   } catch (error) {
-    $.ui.log(`session-board: chmod ${path} failed: ${String(error)}`, { to: 'debug' })
+    $.ui.log(`session-board: work.py board failed: ${String(error)}`, { to: 'debug' })
+    await update($, viewAtom, view => ({ ...view, isFetched: false }))
   }
 }
 
-async function load_board($: EngineInterface, sessionId: string): Promise<Board> {
-  const path = await board_path($, sessionId)
+async function read_leftover($: EngineInterface, sessionId: string): Promise<string[]> {
+  const path = `${(await $.env.get('HOME')) ?? ''}/.claude/session-boards/${sessionId}.json`
 
-  if (path === undefined || !(await $.fs.exists(path))) {
-    return EMPTY_BOARD
-  }
-
-  const board = parse_board(await $.fs.read(path))
-
-  if (board === null) {
-    $.ui.log(`session-board: ${path} is not a board; starting empty`, { to: 'debug' })
-  }
-
-  return board ?? EMPTY_BOARD
-}
-
-async function board_path($: EngineInterface, sessionId: string): Promise<string | undefined> {
-  const home = await $.env.get('HOME')
-
-  return home === undefined ? undefined : `${home}/.claude/session-boards/${sessionId}.json`
+  return (await $.fs.exists(path)) ? parse_leftover(await $.fs.read(path)) : []
 }

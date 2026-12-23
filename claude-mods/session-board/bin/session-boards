@@ -4,8 +4,11 @@
 # writes nothing.
 #
 # Reads, under ~/.claude (or $CLAUDE_CONFIG_DIR):
-#   session-boards/<id>.json  the board the session-board mod keeps per session;
-#                             from 0.2.0 it carries the folder the session started in
+#   local-wiki/               the task files of a machine without the wiki; where the
+#                             wiki is (~/gitRepos/llm-wiki), its work/ is read instead.
+#                             A task names the sessions that hold it
+#   session-boards/<id>.json  boards from before session-board 0.3.0, for a session
+#                             that no task names yet
 #   projects/*/<id>.jsonl     transcripts, for the start folder, the title and the
 #                             last activity of sessions with or without a board
 #   sessions/<pid>.json       the registry of running sessions, only to tell which
@@ -30,6 +33,7 @@ showAll=0
 outputFormat=table
 
 declare -A seen=() livePid=() liveName=() liveCwd=() liveKind=()
+declare -A oldBoard=()
 declare -A boardGoal=() boardDoing=() boardWaiting=() boardTodo=() boardDone=() boardUpdated=() boardCwd=()
 declare -A chatMtime=() chatCwd=() chatTitle=() chatEntry=()
 
@@ -40,9 +44,9 @@ print_usage() {
 이 노드의 Claude Code 세션을 표로 보여 줍니다. 일이 남았는데 돌고 있지 않은 세션은
 "다시 켤 후보"로 따로 모으고 재개 명령을 붙입니다. Claude 없이 돌고, 아무것도 쓰지 않습니다.
 
-  --all            끝난 보드, 비대화형 실행, 오래된 보드 없는 세션까지 보여 줍니다
-  --days N         보드 없는 세션은 대화가 N일 안에 바뀐 것만 보여 줍니다 (기본 7)
-  --stale-hours N  보드가 N시간 넘게 갱신되지 않았으면 낡음으로 표시합니다 (기본 24)
+  --all            끝난 작업, 비대화형 실행, 오래된 작업 없는 세션까지 보여 줍니다
+  --days N         작업 없는 세션은 대화가 N일 안에 바뀐 것만 보여 줍니다 (기본 7)
+  --stale-hours N  작업이 N시간 넘게 갱신되지 않았으면 낡음으로 표시합니다 (기본 24)
   --tsv            모든 칸과 재개 명령을 탭으로 나눠 냅니다
 EOF
 }
@@ -109,7 +113,51 @@ read_registry() {
   done
 }
 
-read_boards() {
+# One line per session that a task names, over all its open tasks: the running one
+# gives the title. A task of another machine is skipped: no transcript here.
+read_tasks() {
+  local root=$HOME/gitRepos/llm-wiki line sessionId goal doing waiting todo finished updated
+  local -a here
+  [[ -f $root/scripts/work.py ]] || root=$CLAUDE_HOME/local-wiki
+  [[ -f $root/scripts/work.py ]] || return 0
+
+  while IFS=$SEP read -r sessionId goal doing waiting todo finished updated; do
+    here=("$PROJECT_DIR"/*/"$sessionId".jsonl)
+    [[ -n ${livePid[$sessionId]:-} || ${#here[@]} -gt 0 ]] || continue
+
+    seen[$sessionId]=1
+    boardGoal[$sessionId]=$goal
+    boardDoing[$sessionId]=$doing
+    boardWaiting[$sessionId]=$waiting
+    boardTodo[$sessionId]=$todo
+    boardDone[$sessionId]=$finished
+    boardUpdated[$sessionId]=$updated
+  done < <(
+    /usr/bin/python3 "$root/scripts/work.py" board 2>/dev/null | jq -r '
+      def clean: tostring | gsub("[\n\t\u001f]"; " ");
+      def isOpen: .status != "완료" and .status != "그만둠";
+      # Times in task files are Korean time.
+      def ms: (try (strptime("%Y-%m-%d %H:%M") | mktime - 32400) catch 0) * 1000;
+      def counts:
+        [.steps[] | select(.done | not)] as $left
+        | ([$left[] | select(.on != "")] | length) as $held
+        | ([$left[] | select(.on == "" and .who != "")] | length) as $claimed
+        | (if .status == "진행중" and ($left | length) > $held then [$claimed, 1] | max else 0 end) as $doing
+        | (if .status == "기다림" then [$held, 1] | max else $held end) as $waiting
+        | (if isOpen then [$doing, $waiting, ([($left | length) - $doing - $held, 0] | max)] else [0, 0, 0] end)
+          + [([.steps[] | select(.done)] | length)];
+      # A task that is open but has every step done still wants closing.
+      def settle: if isOpen and (counts[0:3] | add) == 0 then [1] + counts[1:] else counts end;
+      [.tasks[] | . as $task | .sessions[] | {id: ., task: $task}] | group_by(.id)[]
+      | .[0].id as $id | map(.task)
+      | (map(select(isOpen)) | if length > 0 then . else null end) as $open
+      | (($open // .) | sort_by([(.status != "진행중"), .updated])) as $tasks
+      | [$id, ($tasks[0].title | clean), ([$tasks[] | settle] | transpose | map(add))[], ([$tasks[].updated | ms] | max | floor)]
+      | map(tostring) | join("\u001f")' 2>/dev/null
+  )
+}
+
+read_old_boards() {
   local file sessionId line goal doing waiting todo finished updated cwd
 
   for file in "$BOARD_DIR"/*.json; do
@@ -129,7 +177,11 @@ read_boards() {
     [[ -n $line ]] || continue
     IFS=$SEP read -r goal doing waiting todo finished updated cwd <<<"$line"
 
+    # A task in the wiki replaces the board the session kept before.
+    [[ -z ${boardUpdated[$sessionId]:-} ]] || continue
+
     seen[$sessionId]=1
+    oldBoard[$sessionId]=1
     boardGoal[$sessionId]=$goal
     boardDoing[$sessionId]=$doing
     boardWaiting[$sessionId]=$waiting
@@ -252,7 +304,8 @@ main() {
   command -v jq >/dev/null || die "jq is needed"
 
   read_registry
-  read_boards
+  read_tasks
+  read_old_boards
   read_transcripts
 
   local nowMs sessionId hasBoard isLive open cwd name goal updated activity flags resume age
@@ -300,11 +353,12 @@ main() {
       ((open > 0 && !isLive)) && flags+=('다시 켤 후보')
       ((open > 0 && nowMs - updated > staleHours * 3600000)) && flags+=('낡음')
       ((open == 0)) && flags+=('끝남')
+      [[ -n ${oldBoard[$sessionId]:-} ]] && flags+=('옛 보드')
     else
       goal='-'
       updated=0
       age='-'
-      flags+=('보드 없음')
+      flags+=('작업 없음')
       [[ -n ${chatMtime[$sessionId]:-} ]] && age="대화 $(format_age $((nowMs - chatMtime[$sessionId])))"
     fi
 
@@ -359,11 +413,11 @@ main() {
 
   if ((${#unknown[@]} > 0)); then
     printf '\n'
-    print_section '보드 없이 멈춘 세션' '남은 일이 있는지는 모름' "${unknown[@]}"
+    print_section '작업 없이 멈춘 세션' '남은 일이 있는지는 모름' "${unknown[@]}"
   fi
 
   local notes=()
-  ((hiddenDone == 0)) || notes+=("끝난 보드 ${hiddenDone}개")
+  ((hiddenDone == 0)) || notes+=("끝난 작업 ${hiddenDone}개")
   ((hiddenHeadless == 0)) || notes+=("비대화형 실행 ${hiddenHeadless}개")
 
   printf '\n'
@@ -372,7 +426,7 @@ main() {
     printf '숨김: %s. --all 로 모두 봅니다.\n' "$(IFS=,; printf '%s' "${notes[*]}" | sed 's/,/, /g')"
   fi
 
-  printf '보드 없는 세션은 대화가 %s일 안에 바뀐 것만 보입니다. 보드는 %s시간 넘게 갱신되지 않으면 낡음입니다.\n' \
+  printf '작업 없는 세션은 대화가 %s일 안에 바뀐 것만 보입니다. 작업은 %s시간 넘게 갱신되지 않으면 낡음입니다.\n' \
     "$recentDays" "$staleHours"
 }
 

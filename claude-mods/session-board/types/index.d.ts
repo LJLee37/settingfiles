@@ -1,57 +1,44 @@
-export type ItemState = 'doing' | 'waiting' | 'todo' | 'done'
+// The board shows task files of the shared wiki (work/*.md) and keeps nothing of
+// its own. These are the parts of a task file as `scripts/work.py board` prints
+// them; a machine without the wiki has the same files in a local folder.
 
-export type Item = {
-  id: number
-  text: string
-  state: ItemState
-  // Who the item waits on; only on a waiting item.
-  waitingOn?: string
-  // What shows the item is finished; required on a done item.
-  evidence?: string
-}
+// who and on are '' when nobody holds the step or it waits on nothing.
+export type Step = { done: boolean; text: string; who: string; on: string }
 
-export type PastGoal = {
+export type Task = {
+  name: string
+  title: string
+  status: string
+  owner: string
+  waitingOn: string
+  updated: string
+  // Ids of the sessions that hold the task or one of its steps.
+  sessions: string[]
+  // The name this session goes by in the task; '' in a task of others.
+  actor: string
   goal: string
   doneWhen: string
-  closedAt: number
-  done: Item[]
+  steps: Step[]
+  handover: { label: string; text: string }[]
+  evidence: string[]
 }
 
-export type Board = {
-  version: 1
-  goal: string
-  doneWhen: string
-  items: Item[]
-  nextId: number
-  pastGoals: PastGoal[]
-  // 0 until the first write.
-  updatedAt: number
-  // Turns that did work without touching the board, since the last write.
+export type Reading = { version: 1; isLocal: boolean; isFetched: boolean; tasks: Task[] }
+
+export type View = {
+  sessionId: string
+  // The folder that holds scripts/work.py; '' where there is neither wiki nor local folder.
+  root: string
+  isWiki: boolean
+  tasks: Task[]
+  // When the tasks were last known to match the remote (or the local files); 0 before that.
+  readAt: number
+  isFetched: boolean
+  // Turns that did work without writing a task, since the last write.
   staleTurns: number
-  // The folder the session started in, kept from the first save on, so a shell
-  // command can say where to resume it after a reboot. Absent before 0.2.0.
-  cwd?: string
+  // Open items on this session's board from before 0.3.0, for as long as it has no task.
+  leftover: string[]
 }
-
-// The input of the mod's tool; loose JSON from the model until apply_update checks it.
-export type ItemUpdate = {
-  id?: number
-  text?: string
-  state?: ItemState
-  waitingOn?: string
-  evidence?: string
-}
-
-export type BoardUpdate = {
-  goal?: string
-  doneWhen?: string
-  startNewGoal?: boolean
-  items?: readonly ItemUpdate[]
-  removeIds?: readonly number[]
-}
-
-// The board on screen and the session it belongs to; '' before one is loaded.
-export type BoardView = { sessionId: string; board: Board }
 
 // auto: open beside the transcript, never above the prompt.
 // asked: the person ran /board, so it stays wherever the surface seats it.
@@ -59,15 +46,9 @@ export type BoardView = { sessionId: string; board: Board }
 export type PaneMode = 'auto' | 'asked' | 'closed'
 
 declare module 'claude-code' {
-  // The generated tool types list what was connected at the last save, so a
-  // fresh checkout would not know this mod's own tool without this line.
-  interface McpToolInputs {
-    'mcp__session-board__update': BoardUpdate
-  }
-
   interface PluginState {
     'session-board': {
-      view: Shaped<BoardView>
+      view: Shaped<View>
       tickedAt: number
       paneMode: PaneMode
     }

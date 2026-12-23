@@ -1,7 +1,7 @@
 {
   "name": "session-board",
-  "version": "0.2.0",
-  "description": "Keeps this session's goal, doing, waiting, remaining and done items beside the conversation",
+  "version": "0.3.0",
+  "description": "Shows this session's task files from the shared wiki beside the conversation",
   "author": {
     "name": "ljlee"
   },

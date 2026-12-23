@@ -1,180 +1,102 @@
-import type { Board, BoardUpdate, BoardView, Item, ItemState, ItemUpdate } from '../types'
+import type { Reading, Step, Task, View } from '../types'
 
-// Pure board logic: no `$`, so the hooks module and the tests share it.
+// Pure board logic: no `$`, so the hooks module and the tests share it. Section
+// names and their order are those of a task file in the wiki.
 
-export const EMPTY_BOARD: Board = {
-  version: 1,
-  goal: '',
-  doneWhen: '',
-  items: [],
-  nextId: 1,
-  pastGoals: [],
-  updatedAt: 0,
+export const EMPTY_VIEW: View = {
+  sessionId: '',
+  root: '',
+  isWiki: false,
+  tasks: [],
+  readAt: 0,
+  isFetched: true,
   staleTurns: 0,
+  leftover: [],
 }
 
-export const EMPTY_VIEW: BoardView = { sessionId: '', board: EMPTY_BOARD }
+export const NO_WIKI = '⚠ 위키 연결 안 됨'
 
-const STATE_ORDER: readonly ItemState[] = ['doing', 'waiting', 'todo', 'done']
+// Finished steps and other tasks the pane lists before it folds the rest.
+const DONE_LIMIT = 5
+const OTHER_LIMIT = 8
+// Working turns without a write before Claude is reminded: a session without a
+// task may have forgotten to make one, a session with one may have no news.
+const REMIND_NO_TASK_AFTER = 1
+const REMIND_AFTER = 2
+const STATUS_ORDER = ['진행중', '기다림', '남음', '완료', '그만둠']
+const WRITES = /\bwork\.py\b[\s\S]*?\s(?:new|take|claim|add|step|note|wait|done|drop|release)\s/
 
-const STATE_LABEL: Record<ItemState, string> = {
-  doing: '▶ 진행중',
-  waiting: '⏸ 기다림',
-  todo: '☐ 남음',
-  done: '✓ 완료',
+export type Tone = 'head' | 'body' | 'dim' | 'warn'
+export type Row = { text: string; tone: Tone }
+export type StepState = 'doing' | 'waiting' | 'todo' | 'done'
+
+const MARK: Record<StepState, string> = { doing: '▶', waiting: '⏸', todo: '☐', done: '✓' }
+
+// A Bash call that writes a task through the script, not one that only reads.
+export function is_task_write(command: unknown): boolean {
+  return typeof command === 'string' && WRITES.test(command)
 }
 
-// Done items the pane lists before it folds the older ones.
-const PANE_DONE_LIMIT = 5
-
-export type { BoardUpdate, ItemUpdate }
-
-export type PaneTone = 'head' | 'body' | 'dim' | 'warn'
-export type PaneRow = { text: string; tone: PaneTone }
-
-// The tool's input is loose JSON from the model, so every field is checked here.
-export function apply_update(
-  board: Board,
-  input: BoardUpdate,
-  now: number,
-): { board: Board } | { error: string } {
-  const goal = clean_text(input.goal)
-  const doneWhen = clean_text(input.doneWhen)
-
-  if (input.startNewGoal === true && goal === undefined) {
-    return { error: 'startNewGoal needs goal, the text of the new goal.' }
-  }
-
-  let next: Board = { ...board, items: [...board.items], pastGoals: [...board.pastGoals] }
-
-  if (input.startNewGoal === true) {
-    next = retire_goal(next, now)
-  }
-
-  if (goal !== undefined) {
-    next.goal = goal
-  }
-
-  if (doneWhen !== undefined) {
-    next.doneWhen = doneWhen
-  }
-
-  for (const update of input.items ?? []) {
-    const applied = apply_item(next, update)
-
-    if ('error' in applied) {
-      return applied
-    }
-
-    next = applied.board
-  }
-
-  for (const id of input.removeIds ?? []) {
-    if (!next.items.some(item => item.id === id)) {
-      return { error: `removeIds names #${id}, which is not on the board.` }
-    }
-
-    next.items = next.items.filter(item => item.id !== id)
-  }
-
-  return { board: { ...next, updatedAt: now, staleTurns: 0 } }
-}
-
-function retire_goal(board: Board, now: number): Board {
-  if (board.goal === '') {
-    return board
-  }
-
-  const past = {
-    goal: board.goal,
-    doneWhen: board.doneWhen,
-    closedAt: now,
-    done: board.items.filter(item => item.state === 'done'),
-  }
-
-  return {
-    ...board,
-    doneWhen: '',
-    items: board.items.filter(item => item.state !== 'done'),
-    pastGoals: [...board.pastGoals, past],
-  }
-}
-
-function apply_item(board: Board, update: ItemUpdate): { board: Board } | { error: string } {
-  if (update.state !== undefined && !STATE_ORDER.includes(update.state)) {
-    return { error: `state must be one of ${STATE_ORDER.join(', ')}, not ${String(update.state)}.` }
-  }
-
-  const old = update.id === undefined ? undefined : board.items.find(item => item.id === update.id)
-
-  if (update.id !== undefined && old === undefined) {
-    return { error: `#${update.id} is not on the board; leave id out to add an item.` }
-  }
-
-  const text = clean_text(update.text) ?? old?.text
-
-  if (text === undefined) {
-    return { error: 'A new item needs text.' }
-  }
-
-  const state = update.state ?? old?.state ?? 'todo'
-  const waitingOn = clean_text(update.waitingOn) ?? old?.waitingOn
-  const evidence = clean_text(update.evidence) ?? old?.evidence
-
-  if (state === 'waiting' && waitingOn === undefined) {
-    return { error: `"${text}" is waiting, so it needs waitingOn: who it waits on.` }
-  }
-
-  if (state === 'done' && evidence === undefined) {
-    return { error: `"${text}" is done, so it needs evidence: a commit, a test result, a path or an approval.` }
-  }
-
-  const item: Item = {
-    id: old?.id ?? board.nextId,
-    text,
-    state,
-    ...(state === 'waiting' ? { waitingOn } : {}),
-    ...(evidence === undefined ? {} : { evidence }),
-  }
-
-  // An item that just finished moves to the end, so the list stays newest last.
-  const justDone = state === 'done' && old?.state !== 'done'
-  const rest = board.items.filter(one => one.id !== item.id)
-  const items =
-    old === undefined || justDone
-      ? [...rest, item]
-      : board.items.map(one => (one.id === item.id ? item : one))
-
-  return {
-    board: { ...board, items, nextId: old === undefined ? board.nextId + 1 : board.nextId },
-  }
-}
-
-function clean_text(value: unknown): string | undefined {
-  if (typeof value !== 'string') {
-    return undefined
-  }
-
-  const text = value.trim()
-
-  return text === '' ? undefined : text
-}
-
-export function is_empty(board: Board): boolean {
-  return board.goal === '' && board.items.length === 0
-}
-
-// Reads a saved board; anything else is null, and the board starts empty.
-export function parse_board(text: string): Board | null {
+export function parse_reading(text: string): Reading | null {
   try {
-    const parsed = JSON.parse(text) as Partial<Board> | null
+    const parsed = JSON.parse(text) as Partial<Reading> | null
 
-    return parsed?.version === 1 && Array.isArray(parsed.items) && Array.isArray(parsed.pastGoals)
-      ? ({ ...EMPTY_BOARD, ...parsed } as Board)
-      : null
+    return parsed?.version === 1 && Array.isArray(parsed.tasks) ? (parsed as Reading) : null
   } catch {
     return null
   }
+}
+
+// The open items of a board file from before 0.3.0.
+export function parse_leftover(text: string): string[] {
+  try {
+    const parsed = JSON.parse(text) as { items?: { text?: unknown; state?: unknown }[] } | null
+    const items = Array.isArray(parsed?.items) ? parsed.items : []
+
+    return items.filter(item => item.state !== 'done' && typeof item.text === 'string').map(item => String(item.text))
+  } catch {
+    return []
+  }
+}
+
+function is_open(task: Task): boolean {
+  return task.status !== '완료' && task.status !== '그만둠'
+}
+
+function by_status(a: Task, b: Task): number {
+  return STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || b.updated.localeCompare(a.updated)
+}
+
+// This session's open tasks, or the one it closed last when none is open.
+export function my_tasks(view: View): Task[] {
+  const mine = view.tasks.filter(task => task.sessions.includes(view.sessionId)).sort(by_status)
+  const open = mine.filter(is_open)
+
+  return open.length > 0 ? open : mine.sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, 1)
+}
+
+function other_tasks(view: View): Task[] {
+  return view.tasks.filter(task => is_open(task) && !task.sessions.includes(view.sessionId)).sort(by_status)
+}
+
+// A claimed step is being done. Where none is claimed, a running task is at its
+// first step that waits on nothing.
+export function step_states(task: Task): StepState[] {
+  const isRunning = task.status === '진행중'
+  const isClaimed = task.steps.some(step => !step.done && step.who !== '' && step.on === '')
+  const next = isRunning && !isClaimed ? task.steps.findIndex(step => !step.done && step.on === '') : -1
+
+  return task.steps.map((step, index) => {
+    if (step.done) {
+      return 'done'
+    }
+
+    if (step.on !== '') {
+      return 'waiting'
+    }
+
+    return index === next || (isRunning && step.who !== '') ? 'doing' : 'todo'
+  })
 }
 
 export function format_age(ms: number): string {
@@ -193,118 +115,158 @@ export function format_age(ms: number): string {
   return hours < 24 ? `${hours}시간 전` : `${Math.floor(hours / 24)}일 전`
 }
 
-function format_freshness(board: Board, now: number): string {
-  if (board.staleTurns > 0) {
-    return `⚠ ${board.staleTurns}턴째 미갱신`
-  }
+function format_status(task: Task): string {
+  const done = task.steps.filter(step => step.done).length
+  const waiting = task.waitingOn === '' ? '' : ` [${task.waitingOn}]`
 
-  return board.updatedAt === 0 ? '아직 안 적음' : `${format_age(now - board.updatedAt)} 갱신`
+  return `${task.status}${waiting}, 단계 ${done}/${task.steps.length}`
 }
 
-function items_in(board: Board, state: ItemState): Item[] {
-  return board.items.filter(item => item.state === state)
+function format_step(task: Task, step: Step, index: number, state: StepState): string {
+  const on = step.on === '' ? '' : ` [${step.on}]`
+  const who = step.who === '' || step.who === task.actor ? '' : ` (${step.who})`
+
+  return `${MARK[state]} ${index + 1}. ${step.text}${on}${who}`
 }
 
-// The one line shown when the pane is not beside the transcript.
-export function format_band(board: Board, now: number): string {
-  const doing = items_in(board, 'doing')
-  const first = doing[0]
-  const parts = [`🎯 ${board.goal === '' ? '목표 미정' : board.goal}`]
-
-  if (first !== undefined) {
-    parts.push(`▶ ${first.text}${doing.length > 1 ? ` 외 ${doing.length - 1}` : ''}`)
+function format_freshness(view: View, now: number): Row {
+  if (view.readAt === 0) {
+    return { text: '⚠ 작업을 아직 읽지 못함', tone: 'warn' }
   }
 
-  parts.push(
-    `⏸ ${items_in(board, 'waiting').length}`,
-    `☐ ${items_in(board, 'todo').length}`,
-    `✓ ${items_in(board, 'done').length}`,
-    format_freshness(board, now),
-  )
+  const age = format_age(now - view.readAt)
 
-  return parts.join(' │ ')
+  return view.isFetched
+    ? { text: `${age} 확인`, tone: 'dim' }
+    : { text: `⚠ 위키를 받지 못함, ${age} 내용`, tone: 'warn' }
 }
 
-function item_line(item: Item): string {
-  return item.state === 'waiting'
-    ? `#${item.id} ${item.text} [${item.waitingOn ?? '?'}]`
-    : `#${item.id} ${item.text}`
+function section(name: string, lines: Row[]): Row[] {
+  return lines.length === 0 ? [] : [{ text: name, tone: 'head' }, ...lines]
 }
 
-// The pane's rows, in reading order: what is live first, what is finished last.
-export function pane_rows(board: Board, now: number): PaneRow[] {
-  const rows: PaneRow[] = []
+function task_rows(task: Task): Row[] {
+  const states = step_states(task)
+  const isFolded = (index: number) =>
+    states[index] === 'done' && states.slice(index + 1).filter(state => state === 'done').length >= DONE_LIMIT
+  const folded = states.filter((_, index) => isFolded(index)).length
+  const steps = task.steps.flatMap((step, index): Row[] => {
+    const state = states[index] ?? 'todo'
 
-  if (is_empty(board)) {
-    rows.push({ text: '아직 목표가 없습니다.', tone: 'dim' })
-  } else {
-    rows.push({ text: '목표', tone: 'head' }, { text: board.goal || '미정', tone: 'body' })
+    return isFolded(index) ? [] : [{ text: format_step(task, step, index, state), tone: state === 'done' ? 'dim' : 'body' }]
+  })
 
-    if (board.doneWhen !== '') {
-      rows.push({ text: '완료 기준', tone: 'head' }, { text: board.doneWhen, tone: 'body' })
-    }
+  if (folded > 0) {
+    steps.unshift({ text: `✓ 끝난 단계 ${folded}개 접음`, tone: 'dim' })
   }
 
-  if (!is_empty(board) || board.staleTurns > 0) {
-    rows.push({ text: format_freshness(board, now), tone: board.staleTurns > 0 ? 'warn' : 'dim' })
+  const handover = task.handover.filter(line => line.text !== '' && line.text !== '없음')
+
+  return [
+    { text: task.title, tone: 'head' },
+    { text: `${format_status(task)}, ${task.updated.slice(5)}`, tone: 'dim' },
+    ...section('목표', [{ text: task.goal, tone: 'body' }]),
+    ...section('완료 기준', [{ text: task.doneWhen, tone: 'body' }]),
+    ...section('단계', steps),
+    ...section('이어받기', is_open(task) ? handover.map(line => ({ text: `${line.label}: ${line.text}`, tone: 'body' as const })) : []),
+    ...section('근거', task.evidence.slice(-DONE_LIMIT).map(text => ({ text, tone: 'dim' as const }))),
+  ]
+}
+
+// The pane's rows: this session's task in full, its other tasks and everyone
+// else's by title.
+export function board_rows(view: View, now: number): Row[] {
+  const rows: Row[] = view.isWiki ? [] : [{ text: NO_WIKI, tone: 'warn' }]
+
+  if (view.root === '') {
+    return [...rows, { text: '작업 폴더(~/.claude/local-wiki)도 없습니다.', tone: 'dim' }]
   }
 
-  for (const state of STATE_ORDER) {
-    const items = items_in(board, state)
+  const [first, ...rest] = my_tasks(view)
+  const others = other_tasks(view)
+  const list = (name: string, tasks: Task[], format: (task: Task) => string) =>
+    section(`${name} ${tasks.length}`, [
+      ...tasks.slice(0, OTHER_LIMIT).map(task => ({ text: format(task), tone: 'dim' as const })),
+      ...(tasks.length > OTHER_LIMIT ? [{ text: `외 ${tasks.length - OTHER_LIMIT}개`, tone: 'dim' as const }] : []),
+    ])
+  const blocks = [
+    first === undefined ? [{ text: '이 세션이 맡은 작업이 없습니다.', tone: 'dim' as const }] : task_rows(first),
+    rest.length === 0 ? [] : list('맡은 다른 작업', rest, task => `${task.title} (${format_status(task)})`),
+    others.length === 0 ? [] : list('다른 열린 작업', others, task => `${task.title} (${task.status}, ${task.owner})`),
+    view.leftover.length === 0 ? [] : [{ text: `⚠ 옛 보드에 남은 항목 ${view.leftover.length}개`, tone: 'warn' as const }],
+    [
+      ...(view.staleTurns > 0 ? [{ text: `⚠ ${view.staleTurns}턴째 미갱신`, tone: 'warn' as const }] : []),
+      format_freshness(view, now),
+    ],
+  ].filter(block => block.length > 0)
 
-    if (items.length === 0) {
-      continue
-    }
-
-    rows.push({ text: ' ', tone: 'body' }, { text: `${STATE_LABEL[state]} ${items.length}`, tone: 'head' })
-
-    const shown = state === 'done' ? items.slice(-PANE_DONE_LIMIT) : items
-
-    for (const item of shown) {
-      rows.push({ text: item_line(item), tone: state === 'done' ? 'dim' : 'body' })
-    }
-
-    if (items.length > shown.length) {
-      rows.push({ text: `외 ${items.length - shown.length}개`, tone: 'dim' })
-    }
-  }
-
-  if (board.pastGoals.length > 0) {
-    rows.push({ text: ' ', tone: 'body' }, { text: `지난 목표 ${board.pastGoals.length}개`, tone: 'dim' })
+  for (const [index, block] of blocks.entries()) {
+    rows.push(...(index === 0 ? [] : [{ text: ' ', tone: 'body' as const }]), ...block)
   }
 
   return rows
 }
 
-// The whole board as text: for the model, and for /board show on any surface.
-export function format_text(board: Board, now: number): string {
-  if (is_empty(board)) {
-    return '세션 보드가 비어 있습니다.'
-  }
+// The one line shown when the pane is not beside the transcript.
+export function format_band(view: View, now: number): string {
+  const [task] = my_tasks(view)
+  const parts = view.isWiki ? [] : [NO_WIKI]
 
-  const lines = [`목표: ${board.goal || '미정'}`]
+  if (task === undefined) {
+    parts.push('맡은 작업 없음')
+  } else {
+    const states = step_states(task)
+    const doing = task.steps[states.indexOf('doing')]
+    const count = (state: StepState) => states.filter(one => one === state).length
 
-  if (board.doneWhen !== '') {
-    lines.push(`완료 기준: ${board.doneWhen}`)
-  }
+    parts.push(`🎯 ${task.title}`)
 
-  lines.push(format_freshness(board, now))
-
-  for (const state of STATE_ORDER) {
-    const items = items_in(board, state)
-
-    if (items.length > 0) {
-      lines.push(`${STATE_LABEL[state]}:`)
-
-      for (const item of items) {
-        lines.push(`  ${item_line(item)}${item.evidence === undefined ? '' : ` (근거: ${item.evidence})`}`)
-      }
+    if (doing !== undefined) {
+      parts.push(`▶ ${doing.text}`)
     }
+
+    parts.push(`⏸ ${task.waitingOn === '' ? count('waiting') : task.waitingOn}`, `☐ ${count('todo')}`, `✓ ${count('done')}`)
   }
 
-  for (const past of board.pastGoals) {
-    lines.push(`지난 목표: ${past.goal} (완료 ${past.done.length}개)`)
+  parts.push(view.staleTurns > 0 ? `⚠ ${view.staleTurns}턴째 미갱신` : format_freshness(view, now).text)
+
+  return parts.join(' │ ')
+}
+
+export function format_text(view: View, now: number): string {
+  return board_rows(view, now)
+    .map(row => row.text)
+    .filter(text => text.trim() !== '')
+    .join('\n')
+}
+
+export function stale_reminder(view: View): string | undefined {
+  const hasTask = my_tasks(view).some(is_open)
+
+  if (view.root === '' || view.staleTurns < (hasTask ? REMIND_AFTER : REMIND_NO_TASK_AFTER)) {
+    return undefined
   }
 
-  return lines.join('\n')
+  const script = `python3 ${view.root}/scripts/work.py`
+
+  return hasTask
+    ? `맡은 작업 파일이 ${view.staleTurns}턴째 갱신되지 않았습니다. 단계가 끝났거나 정해진 것, 기다리는 것이 생겼으면 ${script} 의 step, note, wait, done 으로 적으세요. 바뀐 것이 없으면 무시해도 됩니다.`
+    : `일을 했는데 이 세션이 맡은 작업이 없습니다. 한두 번 답하고 끝나는 일이 아니면 ${script} list 로 같은 작업이 있는지 보고 take 하거나, new 로 만들고 take 하세요. 짧은 일이면 무시해도 됩니다.`
+}
+
+// The state handed back to Claude after a compaction or a resume.
+export function reinjection(view: View, now: number): string | undefined {
+  const parts: string[] = []
+
+  if (my_tasks(view).length > 0) {
+    parts.push(`이 세션이 맡은 작업의 현재 상태입니다(대화가 요약되거나 재개되어 다시 알립니다).\n${format_text(view, now)}`)
+  }
+
+  if (view.leftover.length > 0) {
+    parts.push(
+      `옛 세션 보드에 남은 항목입니다. 아직 남은 일이면 python3 ${view.root}/scripts/work.py 로 작업 파일에 옮기세요.\n${view.leftover.map(text => `- ${text}`).join('\n')}`,
+    )
+  }
+
+  return parts.length === 0 ? undefined : parts.join('\n\n')
 }

@@ -4,6 +4,7 @@
 #   - ~/.claude/CLAUDE.md 를 ljgaming/CLAUDE.md 에서 복사합니다.
 #   - Claude Code mod(usage-meter, session-board)는 claude-mods/(server-automation 원본의 사본)를 로컬 폴더
 #     마켓플레이스로 등록해 user scope 로 깝니다. 폴더에서 바로 읽으므로 git pull 하면 새 세션부터 새 판입니다.
+#   - 통합 위키 대신 같은 형식의 작업 파일 폴더(~/.claude/local-wiki)의 스크립트를 둡니다(2026-12-23).
 #   - 이 clone 의 git pull 이 커밋 서명(토큰 A, B)을 확인하게 합니다(2026-11-19).
 #   - LJTF 카드를 가상 머신으로 켜는 ljtf-vm 을 링크하고 ~/.ssh/config 에 그 블록을 둡니다(2026-12-14).
 #
@@ -71,6 +72,21 @@ else
     fi
   done
 fi
+
+# --- 2b. 작업 파일 폴더 ------------------------------------------------------------------
+# 이 기기에는 통합 위키를 두지 않습니다(2026-12-23 사용자 결정). 세션 보드가 위키와 같은 형식으로 돌게 같은 스크립트만
+# ~/.claude/local-wiki/scripts 에 둡니다. 작업 파일(work/)은 이 기기에만 있고 여기서 건드리지 않습니다.
+step "작업 파일 폴더 (~/.claude/local-wiki)"
+for f in work.py common.py; do
+  src="$mods/session-board/local-wiki/$f"; dst="$HOME/.claude/local-wiki/scripts/$f"
+  if cmp -s "$src" "$dst"; then
+    ok "$f"
+  elif doing; then
+    install -D -m 644 "$src" "$dst" && chmod 700 "$HOME/.claude/local-wiki" && did "$f"
+  else
+    todo "$f 없거나 다름"
+  fi
+done
 
 # --- 3. settingfiles 커밋 서명 확인 -------------------------------------------------------
 # 저장소의 git-allowed-signers(토큰 A, B 의 공개 키)를 ~/.config/git/allowed_signers 로 처음 한 번만 복사하고, 이 clone 의

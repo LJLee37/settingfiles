@@ -152,7 +152,7 @@ check 'a 0.1.0 board takes its folder from the transcript' equals "$(tsv_field "
 check 'a board without a transcript keeps its own folder' equals "$(tsv_field "$D" s-orphan cwd)" "$FAKE_HOME/proj-b"
 check 'the resume command quotes a folder with a space' \
   equals "$(tsv_field "$D" s-space resume)" 'cd ~/my\ proj && claude --resume s-space'
-check 'a session known only from its transcript shows' contains "$(tsv_field "$D" s-chat flags)" '보드 없음'
+check 'a session known only from its transcript shows' contains "$(tsv_field "$D" s-chat flags)" '작업 없음'
 check 'its title is the newest one' equals "$(tsv_field "$D" s-chat title)" '대화만 있는 세션'
 check 'a headless run is hidden' not has_row "$D" s-headless
 check 'a headless run shows with --all' has_row "$A" s-headless
@@ -163,10 +163,10 @@ check 'the .key file is never read' not has_row "$A" s-key
 check 'nothing is written to stderr' equals "$(cat "$WORK/default.err" "$WORK/all.err" "$WORK/table.err")" ''
 check 'the table lists the candidates with resume commands' contains "$(cat "$WORK/table.txt")" '다시 켤 후보 5개'
 check 'the table carries a resume line' contains "$(cat "$WORK/table.txt")" 'cd ~/proj-b && claude --resume s-dead'
-check 'the table says what it hid' contains "$(cat "$WORK/table.txt")" '끝난 보드 1개'
+check 'the table says what it hid' contains "$(cat "$WORK/table.txt")" '끝난 작업 1개'
 check 'a stopped session without a board gets its resume command too' \
   contains "$(cat "$WORK/table.txt")" $'  대화만 있는 세션\n    cd ~/proj-d && claude --resume s-chat'
-check 'both stopped sessions without a board are listed' contains "$(cat "$WORK/table.txt")" '보드 없이 멈춘 세션 2개'
+check 'both stopped sessions without a board are listed' contains "$(cat "$WORK/table.txt")" '작업 없이 멈춘 세션 2개'
 check 'a session started in the home folder resumes from ~' \
   equals "$(tsv_field "$D" s-home resume)" 'cd ~ && claude --resume s-home'
 check 'a running session gets no resume line' not contains "$(cat "$WORK/table.txt")" 'claude --resume s-live'
@@ -179,6 +179,44 @@ run "$WORK/rebooted" --tsv >"$WORK/rebooted.tsv"
 check 'with no registry every open board is a candidate' contains "$(tsv_field "$WORK/rebooted.tsv" s-live flags)" '다시 켤 후보'
 check 'with no registry the folder still comes from the board' \
   equals "$(tsv_field "$WORK/rebooted.tsv" s-live cwd)" "$FAKE_HOME/proj-a"
+
+# Task files, written by the real script: the wiki's folder first, then the local one.
+make_tasks() {
+  local root=$1
+  mkdir -p "$root/scripts"
+  cp "$HERE"/../local-wiki/*.py "$root/scripts/"
+  task() { CLAUDE_CODE_SESSION_ID=$1 /usr/bin/python3 "$root/scripts/work.py" "${@:2}" >/dev/null; }
+  task s-chat new "첫 일" --step 하나 --step 둘 --step 셋 --step 넷 --as a
+  task s-chat take 첫-일 --as a
+  task s-chat step 첫-일 1 --as a
+  task s-chat wait 첫-일 2 --on 사용자 --as a
+  task s-dead new "옮긴 일" --step 하나 --as b
+  task s-dead take 옮긴-일 --as b
+  task s-dead done 옮긴-일 --evidence 끝 --as b
+  task s-home claim 첫-일 3 --as c
+  task s-elsewhere new "남의 기기" --step 하나 --as d
+  task s-elsewhere take 남의-기기 --as d
+}
+write_chat s-dead "$FAKE_HOME/proj-b" cli "옮긴 세션"
+make_tasks "$CONFIG/local-wiki"
+run "$CONFIG" --tsv --all >"$WORK/tasks.tsv" 2>"$WORK/tasks.err"
+W=$WORK/tasks.tsv
+check 'a task gives the session its title' equals "$(tsv_field "$W" s-chat goal)" '첫 일'
+check 'steps are counted by state' equals \
+  "$(for c in doing waiting todo done; do tsv_field "$W" s-chat "$c"; done | tr '\n' ' ')" '1 1 1 1 '
+check 'a session that holds one step is named too' equals "$(tsv_field "$W" s-home goal)" '첫 일'
+check 'open steps and no process make a candidate' contains "$(tsv_field "$W" s-chat flags)" '다시 켤 후보'
+check 'a task replaces the old board' equals "$(tsv_field "$W" s-dead goal)" '옮긴 일'
+check 'a closed task is finished' equals "$(tsv_field "$W" s-dead flags)" '끝남'
+check 'a session without a task keeps its old board' contains "$(tsv_field "$W" s-orphan flags)" '옛 보드'
+check 'a task of another machine is not listed' not has_row "$W" s-elsewhere
+check 'the time of a task is Korean time' \
+  test "$(($(date +%s%3N) - $(tsv_field "$W" s-chat boardUpdatedMs)))" -lt 180000
+check 'tasks write nothing to stderr' equals "$(cat "$WORK/tasks.err")" ''
+make_tasks "$FAKE_HOME/gitRepos/llm-wiki"
+mv "$FAKE_HOME/gitRepos/llm-wiki/work"/*첫-일.md "$WORK/"
+run "$CONFIG" --tsv --all >"$WORK/wiki.tsv"
+check 'where the wiki is, the local folder is not read' contains "$(tsv_field "$WORK/wiki.tsv" s-chat flags)" '작업 없음'
 
 mkdir -p "$WORK/empty"
 check 'a node with no sessions says so' equals "$(run "$WORK/empty" | head -n 1)" '보여 줄 세션이 없습니다.'

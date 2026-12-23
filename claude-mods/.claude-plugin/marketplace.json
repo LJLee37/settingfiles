@@ -11,7 +11,7 @@
     {
       "name": "session-board",
       "source": "./session-board",
-      "description": "Keeps this session's goal, doing, waiting, remaining and done items beside the conversation"
+      "description": "Shows this session's task files from the shared wiki beside the conversation"
     }
   ]
 }

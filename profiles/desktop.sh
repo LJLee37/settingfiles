@@ -1,7 +1,9 @@
 # desktop 프로필 설정: 블루투스 서비스, 기본 편집기 nvim, 터미널 앱 Ghostty, SSH 에이전트(FIDO2), DNS 고정.
 #
-# 기본 텍스트 편집기는 nvim 입니다(2026-11-13 사용자 결정). nvim.desktop 이 받는 MIME 형식마다 이 사용자의
+# 기본 텍스트 편집기는 nvim 입니다(2026-11-13 사용자 결정). nvim 의 데스크톱 파일이 받는 MIME 형식마다 이 사용자의
 # ~/.config/mimeapps.list 에 기본으로 적습니다(GNOME, Plasma 둘 다 이 파일을 봄). 셸의 $EDITOR 는 .zshrc 가 이미 nvim 입니다.
+# 파일 이름은 neovim 0.13.0 에서 nvim.desktop 이 org.neovim.nvim.desktop 으로 바뀌었습니다(2026-12-24 확인). 그 전 판을 쓰는
+# 기기도 있을 수 있어 둘 가운데 있는 것을 씁니다.
 # nvim, htop 처럼 터미널에서 도는 앱(Terminal=true)을 띄우는 터미널은 데스크톱마다 따로 정합니다.
 #  - GTK(GLib): xdg-terminal-exec 가 ~/.config/xdg-terminals.list 의 앱을 고름
 #  - KDE(KIO 6.32): kdeglobals [General] TerminalApplication, 없으면 konsole 이라 Konsole 이 없는 기기에서는
@@ -31,11 +33,21 @@
 # LJTF.local, LJGaming.local 이 엉뚱한 공인 주소로 풀렸습니다(2026-11-23, ArchWiki 「Avahi」 의 nss-mdns 절). 세 DNS 는 NXDOMAIN 을
 # 줍니다. 서버들의 VPN 이 주는 DNS 도 1.1.1.1, 1.0.0.1 입니다. 카페 등에서 로그인 화면(캡티브 포털)이 뜨지 않으면 이 파일을
 # 잠시 치우고 `sudo systemctl reload NetworkManager` 합니다.
-EDITOR_DESKTOP=nvim.desktop
 TERMINAL_DESKTOP=com.mitchellh.ghostty.desktop
 TERMINAL_LIST="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-terminals.list"
-editor_types() { sed -n 's/^MimeType=//p' "/usr/share/applications/$EDITOR_DESKTOP" | tr ';' ' '; }
-editor_ok() { [ "$(xdg-mime query default text/plain 2>/dev/null)" = "$EDITOR_DESKTOP" ]; }
+APPS_DIR=/usr/share/applications
+editor_desktop() {
+  local f
+  for f in org.neovim.nvim.desktop nvim.desktop; do
+    if [ -f "$APPS_DIR/$f" ]; then echo "$f"; return 0; fi
+  done
+  return 1
+}
+editor_types() { sed -n 's/^MimeType=//p' "$APPS_DIR/$1" | tr ';' ' '; }
+editor_ok() {
+  local want
+  want=$(editor_desktop) && [ "$(xdg-mime query default text/plain 2>/dev/null)" = "$want" ]
+}
 terminal_ok() { [ "$(cat "$TERMINAL_LIST" 2>/dev/null)" = "$TERMINAL_DESKTOP" ]; }
 kde_terminal_ok() { [ "$(kreadconfig6 --file kdeglobals --group General --key TerminalApplication 2>/dev/null)" = ghostty ]; }
 AGENT_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/61-ssh-agent.conf"
@@ -83,11 +95,13 @@ post() {
     did "DNS 고정($DNS_CONF)"
   fi
   if [ "$(id -u)" -eq 0 ]; then todo "기본 편집기와 터미널은 첫 부팅 뒤 사용자로 다시 돌릴 때 정함"; return 0; fi
-  if editor_ok; then ok "기본 편집기 nvim"; else
+  local editor
+  if editor_ok; then ok "기본 편집기 nvim"
+  elif editor=$(editor_desktop); then
     # shellcheck disable=SC2046  # MIME 형식을 낱개 인자로
-    xdg-mime default "$EDITOR_DESKTOP" $(editor_types)
-    did "기본 편집기 nvim(~/.config/mimeapps.list)"
-  fi
+    xdg-mime default "$editor" $(editor_types "$editor")
+    did "기본 편집기 nvim($editor, ~/.config/mimeapps.list)"
+  else todo "$APPS_DIR 에 nvim 의 데스크톱 파일이 없음(기본 편집기를 못 정함)"; fi
   if terminal_ok; then ok "터미널 앱은 Ghostty(GTK)"; else
     mkdir -p "$(dirname "$TERMINAL_LIST")"
     printf '%s\n' "$TERMINAL_DESKTOP" > "$TERMINAL_LIST"

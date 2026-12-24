@@ -1,7 +1,7 @@
 # 화면이 있는 기기의 공통. GNOME 이든 Plasma 든 같이 깝니다(2026-11-18, gnome 에서 옮기고 LJGaming 에 손으로 깐 것을 더함).
 # 터미널과 편집기
 ghostty                 # OSC 52 를 받는 터미널. ssh 안의 herdr, Claude Code, nvim 복사가 이 기기 클립보드로(ghostty-config)
-xdg-terminal-exec       # GTK 앱이 터미널 앱(nvim.desktop 등)을 띄울 터미널을 고름. desktop.sh 가 Ghostty 로 정함
+xdg-terminal-exec       # GTK 앱이 터미널 앱(nvim 등)을 띄울 터미널을 고름. desktop.sh 가 Ghostty 로 정함
 wl-clipboard            # Wayland 클립보드(wl-copy). tmux 와 herdr 원격 모드가 이걸로 복사
 xdg-utils               # xdg-open, xdg-mime(desktop.sh 가 기본 편집기를 nvim 으로 정함)
 # 한글과 글꼴

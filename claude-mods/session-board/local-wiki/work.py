@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from common import FM_RE, KST, ROOT, frontmatter, git, now
 
@@ -66,6 +67,7 @@ def field_line(text, label, value):
 
 
 def find(name):
+    name = name.lower()  # `new` makes lower-case file names
     hits = [t for t in tasks() if name in t[0].stem]
     exact = [t for t in hits if t[0].stem == name]
     hits = exact or hits
@@ -133,13 +135,35 @@ def render():
     return "\n".join(out).rstrip("\n") + "\n"
 
 
+lock = None
+
+
+def hold_lock(seconds):
+    """One process at a time per clone (worktrees included): overlapping pulls corrupt each other's FETCH_HEAD. Held until the process ends."""
+    global lock
+    if lock:  # a retry after a lost push race; opening it again would wait for ourselves
+        return True
+    where = WORK / ".lock" if LOCAL else Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()) / "work.lock"
+    f = open(where, "w")
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = f
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.1)
+
+
 def remote_tasks(fetch):
     """The task files on the last fetched remote as (stem, text), without touching the working tree, and whether the fetch worked."""
     ok = True
-    if fetch:
+    if fetch and hold_lock(0):  # busy means another session is fetching right now, so what it brings will do
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true", "SSH_ASKPASS_REQUIRE": "never", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
         try:
-            ok = subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin", "master"], capture_output=True, env=env, timeout=20).returncode == 0
+            ok = subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "--no-write-fetch-head", "origin", "master"], capture_output=True, env=env, timeout=20).returncode == 0
         except subprocess.TimeoutExpired:
             ok = False
     ref = "origin/master" if git("rev-parse", "-q", "--verify", "origin/master", check=False).returncode == 0 else "HEAD"
@@ -260,7 +284,6 @@ def main():
 
 
 def run(a):
-    global lock
     if a.cmd == "list":
         for p, fm, text in tasks():
             if fm.get("status") in OPEN:
@@ -279,8 +302,8 @@ def run(a):
     if LOCAL:
         a.local = True
         WORK.mkdir(exist_ok=True)
-        lock = open(WORK / ".lock", "w")  # held until the process ends
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    if not hold_lock(90):
+        raise SystemExit("같은 clone 에서 다른 세션이 90초 넘게 쓰고 있습니다. 적지 못했으니 잠시 뒤 같은 명령을 다시 주세요.")
     if not a.local:
         dirty = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
         if dirty:

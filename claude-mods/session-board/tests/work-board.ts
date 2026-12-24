@@ -6,12 +6,12 @@ export const WORK_BOARD: unknown = {
   "isFetched": true,
   "tasks": [
     {
-      "name": "2026-12-23-견본-작업",
+      "name": "2026-12-24-견본-작업",
       "title": "견본 작업",
       "status": "진행중",
       "owner": "claude-code:test:one",
       "waitingOn": "",
-      "updated": "2026-12-23 18:20",
+      "updated": "2026-12-24 12:26",
       "sessions": [
         "sid-a"
       ],

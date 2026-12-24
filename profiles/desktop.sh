@@ -20,6 +20,10 @@
 # 쓰이게 됨). 키 파일 암호(인증서 키 id_ed25519)는 기억시켜도 됩니다.
 # SUDO_ASKPASS 도 같은 창으로 둡니다. 터미널이 없는 곳(Claude Code 의 Bash)에서 sudo -A <명령> 을 부르면 비밀번호를 창으로
 # 묻습니다(2026-11-19 사용자 결정, LJTF 에서 시험). sudo 비밀번호는 Remember password 를 켜지 않습니다(켜면 묻지 않고 root 가 됨).
+# 에이전트는 Plasma 보다 먼저 뜰 수 있습니다(ssh 로 먼저 들어오면 그때 켜짐). 그러면 화면 정보(DISPLAY) 없이 떠서 PIN 창을 띄우지 못하고
+# 토큰 서명이 "incorrect passphrase supplied" 로 실패합니다(2026-12-24 LJTF: 에이전트 11:04:05, Plasma 11:05:22). 그래서
+# 에이전트에는 창을 부르는 때의 화면 정보를 사용자 관리자에게서 읽는 래퍼(ASKPASS_BIN)를 주고, force 로 늘 부르게 합니다.
+# DISPLAY 의 값은 에이전트가 터치 안내 창을 건너뛰지 않게 할 뿐이고, 래퍼가 지금 값으로 바꿉니다.
 # environment.d 는 사용자 관리자가 다시 뜰 때 읽으므로(linger 면 재부팅) 지금 관리자에는 set-environment 로도 넣습니다.
 #
 # DNS 고정: NetworkManager 전역 DNS 로 모든 연결(VPN 포함)의 DNS 를 1.1.1.1, 1.0.0.1, 8.8.8.8 로 덮습니다(2026-11-24 사용자
@@ -40,6 +44,30 @@ SSH_ASKPASS=/usr/bin/ksshaskpass
 SSH_ASKPASS_REQUIRE=prefer
 SUDO_ASKPASS=/usr/bin/ksshaskpass'
 agent_conf_ok() { [ "$(grep -v -E '^\s*(#|$)' "$AGENT_CONF" 2>/dev/null)" = "$AGENT_WANT" ]; }
+ASKPASS_BIN="$HOME/.local/bin/ssh-askpass-session"
+ASKPASS_WANT='#!/usr/bin/env bash
+# settingfiles desktop.sh: ssh-agent 가 부르는 PIN, 암호 창. 화면 정보를 부르는 때에 읽어서, 에이전트가 Plasma 보다 먼저
+# 떴어도 창이 뜹니다. 로그인한 Plasma 가 없으면 바로 실패합니다.
+unset DISPLAY WAYLAND_DISPLAY
+while IFS= read -r line; do
+  case "$line" in DISPLAY=* | WAYLAND_DISPLAY=* | XAUTHORITY=* | XDG_CURRENT_DESKTOP=* | LANG=*) export "${line?}" ;; esac
+done < <(systemctl --user show-environment)
+[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || exit 1
+exec /usr/bin/ksshaskpass "$@"'
+AGENT_DROPIN="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/ssh-agent.service.d/50-askpass.conf"
+DROPIN_WANT='[Service]
+Environment=DISPLAY=:0 SSH_ASKPASS=%h/.local/bin/ssh-askpass-session SSH_ASKPASS_REQUIRE=force'
+askpass_ok() {
+  [ -x "$ASKPASS_BIN" ] && [ "$(cat "$ASKPASS_BIN")" = "$ASKPASS_WANT" ] &&
+    [ "$(grep -v -E '^\s*(#|$)' "$AGENT_DROPIN" 2>/dev/null)" = "$DROPIN_WANT" ]
+}
+# 돌고 있는 에이전트가 이 설정으로 떴는지. 안 떠 있으면 다음에 뜰 때 쓰므로 괜찮습니다.
+askpass_live() {
+  local t
+  t=$(systemctl --user show -P ExecMainStartTimestamp ssh-agent.service 2>/dev/null)
+  [ -z "$t" ] || [ "$(date -d "$t" +%s)" -ge "$(stat -c %Y "$AGENT_DROPIN" 2>/dev/null || echo 0)" ]
+}
+ASKPASS_TODO="ssh-agent 를 다시 띄워야 새 PIN 창 설정을 씀(다시 로그인하거나: systemctl --user restart ssh-agent.service && ssh-add ~/.ssh/id_ed25519. 올린 키가 내려가니 ssh 를 쓰는 작업이 없을 때)"
 agent_on() { systemctl --user is-enabled -q ssh-agent.socket 2>/dev/null; }
 DNS_CONF=/etc/NetworkManager/conf.d/50-settingfiles-dns.conf
 DNS_WANT='[global-dns-domain-*]
@@ -79,6 +107,15 @@ post() {
     systemctl --user set-environment SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/ssh-agent.socket" SSH_ASKPASS=/usr/bin/ksshaskpass SSH_ASKPASS_REQUIRE=prefer SUDO_ASKPASS=/usr/bin/ksshaskpass
     did "SSH_AUTH_SOCK, SSH_ASKPASS, SSH_ASKPASS_REQUIRE, SUDO_ASKPASS($AGENT_CONF, 새로 여는 앱부터. 이미 뜬 셸과 앱은 다시 열 때)"
   fi
+  if askpass_ok; then ok "에이전트의 PIN 창($ASKPASS_BIN)"; else
+    mkdir -p "$(dirname "$ASKPASS_BIN")" "$(dirname "$AGENT_DROPIN")"
+    printf '%s\n' "$ASKPASS_WANT" > "$ASKPASS_BIN"
+    chmod 755 "$ASKPASS_BIN"
+    printf '# settingfiles desktop.sh: Plasma 보다 먼저 떠도 PIN 창을 띄우게 함\n%s\n' "$DROPIN_WANT" > "$AGENT_DROPIN"
+    systemctl --user daemon-reload
+    did "에이전트의 PIN 창($ASKPASS_BIN, $AGENT_DROPIN)"
+  fi
+  if ! askpass_live; then todo "$ASKPASS_TODO"; fi
   if command -v kwriteconfig6 >/dev/null; then
     if kde_terminal_ok; then ok "터미널 앱은 Ghostty(KDE)"; else
       kwriteconfig6 --notify --file kdeglobals --group General --key TerminalApplication ghostty
@@ -94,6 +131,9 @@ check() {
   if agent_on; then ok "ssh-agent.socket(OpenSSH 에이전트)"; else todo "ssh-agent.socket 꺼져 있음"; fi
   if gcr_off; then ok "gcr-ssh-agent 막힘(mask)"; else todo "gcr-ssh-agent 가 mask 되지 않음(GNOME 세션이 다시 켜고 FIDO2 sk 키 서명을 거절함)"; fi
   if agent_conf_ok; then ok "SSH_AUTH_SOCK, SSH_ASKPASS, SSH_ASKPASS_REQUIRE, SUDO_ASKPASS($AGENT_CONF)"; else todo "$AGENT_CONF 가 다름"; fi
+  if ! askpass_ok; then todo "$ASKPASS_BIN 이나 $AGENT_DROPIN 이 없거나 다름(에이전트의 PIN 창)"
+  elif askpass_live; then ok "에이전트의 PIN 창($ASKPASS_BIN)"
+  else todo "$ASKPASS_TODO"; fi
   if command -v kreadconfig6 >/dev/null; then
     if kde_terminal_ok; then ok "터미널 앱은 Ghostty(KDE)"; else todo "kdeglobals TerminalApplication 이 ghostty 가 아님"; fi
   fi
